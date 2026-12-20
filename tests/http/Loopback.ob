@@ -1,0 +1,155 @@
+MODULE Main;
+IMPORT H := HTTP, IP := Net.IP, TCP := Net.TCP, E := Host.Events, S := Net.Status,
+       B := IO.Buffered, IO, Bytes;
+
+VAR events: E.Handle;
+
+PROCEDURE Wait(VAR stream: TCP.Stream; interest: INTEGER);
+VAR key, flags: INTEGER;
+BEGIN
+  ASSERT(TCP.Watch(events, stream, interest, 42) = IO.Ok);
+  ASSERT(S.FromHost(E.Wait(events, 3000, key, flags)) = IO.Ok); ASSERT(key = 42);
+  ASSERT(TCP.Unwatch(events, stream) = IO.Ok)
+END Wait;
+
+PROCEDURE Pair(VAR client, server: TCP.Stream);
+VAR listener: TCP.Listener; addr: IP.Address; ep: IP.Endpoint; port, status, key, flags: INTEGER;
+BEGIN
+  ASSERT(IP.Parse("127.0.0.1", addr)); ASSERT(IP.MakeEndpoint(addr, 0, ep));
+  ASSERT(TCP.Listen(listener, ep, 4) = IO.Ok); ASSERT(TCP.Port(listener, port) = IO.Ok);
+  ASSERT(IP.MakeEndpoint(addr, port, ep));
+  status := TCP.Connect(client, ep);
+  WHILE status = IO.WouldBlock DO
+    Wait(client, TCP.Writable); status := TCP.Finish(client)
+  END;
+  ASSERT(status = IO.Ok);
+  ASSERT(TCP.WatchListener(events, listener, 1) = IO.Ok);
+  ASSERT(S.FromHost(E.Wait(events, 3000, key, flags)) = IO.Ok); ASSERT(key = 1);
+  ASSERT(TCP.Accept(listener, server) = IO.Ok); ASSERT(TCP.CloseListener(listener) = IO.Ok)
+END Pair;
+
+PROCEDURE Send(VAR client: TCP.Stream; input: STRING);
+VAR wire: ARRAY 256 OF BYTE; pos, i, n, code, count: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(input) - 1 DO wire[i] := ORD(input[i]) END;
+  WHILE pos < LEN(input) DO
+    count := LEN(input) - pos; IF count > 13 THEN count := 13 END;
+    code := TCP.WriteSome(client, wire, pos, count, n);
+    IF code = IO.WouldBlock THEN Wait(client, TCP.Writable)
+    ELSE ASSERT((code = IO.Ok) & (n > 0)); INC(pos, n)
+    END
+  END
+END Send;
+
+(* The caller owns the ring after Drain. Advance the socket cursor only
+   by the accepted count. Pause the producer when the ring fills. *)
+PROCEDURE Flush(VAR server: TCP.Stream; VAR w: H.Writer);
+VAR ring: B.Buffer; data: ARRAY 5 OF BYTE; part: Bytes.Range;
+    n, code, before, count: INTEGER;
+BEGIN
+  B.Init(ring, data);
+  WHILE (H.Pending(w) > 0) OR (B.Pending(ring) > 0) DO
+    IF (H.Pending(w) > 0) & (B.Available(ring) > 0) THEN
+      ASSERT(H.Drain(w, ring, data, n) = IO.Ok);
+      IF B.Available(ring) = 0 THEN
+        before := H.Pending(w);
+        IF H.Sent(w) THEN ASSERT(H.Drain(w, ring, data, n) = IO.End)
+        ELSE ASSERT(H.Drain(w, ring, data, n) = IO.WouldBlock) END;
+        ASSERT((n = 0) & (H.Pending(w) = before))
+      END
+    END;
+    ASSERT(B.Readable(ring, part) = IO.Ok);
+    count := part.count; IF count > 2 THEN count := 2 END;
+    code := TCP.WriteSome(server, data, part.start, count, n);
+    IF code = IO.WouldBlock THEN Wait(server, TCP.Writable)
+    ELSE ASSERT((code = IO.Ok) & (n > 0)); ASSERT(B.Consume(ring, n))
+    END
+  END
+END Flush;
+
+PROCEDURE Respond(VAR server: TCP.Stream; VAR w: H.Writer; p: H.Parser; index: INTEGER);
+VAR payload: ARRAY 3 OF BYTE; n, i: INTEGER;
+BEGIN
+  IF index = 1 THEN ASSERT(H.StartFixed(w, 200, 3, ~H.KeepAlive(p)) = IO.Ok)
+  ELSE ASSERT(H.StartChunked(w, 200, ~H.KeepAlive(p)) = IO.Ok)
+  END;
+  ASSERT(H.EndHeaders(w) = IO.Ok); Flush(server, w);
+  FOR i := 0 TO 2 DO payload[i] := 65 + 3 * (index - 1) + i END;
+  IF index = 1 THEN
+    ASSERT(H.Write(w, payload, 0, 3, n) = IO.Ok); ASSERT(n = 3)
+  ELSE
+    ASSERT(H.Write(w, payload, 0, 1, n) = IO.Ok); ASSERT(n = 1);
+    ASSERT(H.Write(w, payload, 1, 2, n) = IO.WouldBlock); ASSERT(n = 0);
+    Flush(server, w);
+    ASSERT(H.Write(w, payload, 1, 2, n) = IO.Ok); ASSERT(n = 2)
+  END;
+  Flush(server, w); ASSERT(H.EndResponse(w) = IO.Ok);
+  Flush(server, w); ASSERT(H.Sent(w))
+END Respond;
+
+PROCEDURE Verify(VAR client: TCP.Stream);
+VAR expected: STRING; data: ARRAY 3 OF BYTE; pos, i, n, code: INTEGER;
+BEGIN
+  expected := "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nABCHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\nD\r\n2\r\nEF\r\n0\r\n\r\n";
+  REPEAT
+    code := TCP.ReadSome(client, data, 0, LEN(data), n);
+    IF code = IO.WouldBlock THEN Wait(client, TCP.Readable)
+    ELSIF code = IO.Ok THEN
+      ASSERT((n > 0) & (pos + n <= LEN(expected)));
+      FOR i := 0 TO n - 1 DO ASSERT(data[i] = ORD(expected[pos])); INC(pos) END
+    ELSE ASSERT(code = IO.End)
+    END
+  UNTIL code = IO.End;
+  ASSERT(pos = LEN(expected))
+END Verify;
+
+(* Read only on an empty ring. Body must be processed before Consume.
+   The client keeps its write side open while the server dispatches. *)
+PROCEDURE Receive(VAR server: TCP.Stream);
+VAR ring: B.Buffer; data: ARRAY 11 OF BYTE; p: H.Parser; w: H.Writer;
+    window, body, target: Bytes.Range; path: ARRAY 2 OF BYTE;
+    code, event, n, consumed, heads, messages, decoded, i: INTEGER;
+BEGIN
+  B.Init(ring, data); ASSERT(H.Reset(p, 3));
+  WHILE messages < 2 DO
+    IF B.Pending(ring) = 0 THEN
+      ASSERT(B.Writable(ring, window) = IO.Ok);
+      code := TCP.ReadSome(server, data, window.start, window.count, n);
+      IF code = IO.WouldBlock THEN Wait(server, TCP.Readable)
+      ELSE ASSERT((code = IO.Ok) & (n > 0)); ASSERT(B.Commit(ring, n))
+      END
+    END;
+    IF B.Readable(ring, window) = IO.Ok THEN
+      event := H.Feed(p, data, window.start, window.count, consumed, body);
+      IF event = H.Headers THEN
+        INC(heads); ASSERT(H.KeepAlive(p) = (heads = 1));
+        ASSERT(H.Target(p, target)); ASSERT(H.Copy(p, target, path, 0));
+        ASSERT((target.count = 2) & (path[0] = 47) & (path[1] = 48 + heads))
+      ELSIF event = H.Body THEN
+        FOR i := body.start TO body.start + body.count - 1 DO
+          ASSERT(data[i] = 97 + decoded); INC(decoded)
+        END
+      ELSE ASSERT((event = H.NeedMore) OR (event = H.Done))
+      END;
+      ASSERT(consumed > 0); ASSERT(B.Consume(ring, consumed));
+      IF H.Complete(p) THEN
+        INC(messages); ASSERT(decoded = 3 * messages);
+        Respond(server, w, p, messages);
+        IF messages = 1 THEN ASSERT(H.Reset(p, 3)) END
+      END
+    END
+  END;
+  ASSERT((heads = 2) & (B.Pending(ring) = 0))
+END Receive;
+
+PROCEDURE main*(): INTEGER;
+VAR client, server: TCP.Stream;
+BEGIN
+  ASSERT(S.FromHost(E.Create(events)) = IO.Ok); Pair(client, server);
+  Send(client, "POST /1 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\nPOST /2 HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndef");
+  Receive(server); ASSERT(TCP.ShutdownWrite(server) = IO.Ok); Verify(client);
+  ASSERT(TCP.Close(server) = IO.Ok); ASSERT(TCP.Close(client) = IO.Ok);
+  ASSERT(S.FromHost(E.Close(events)) = IO.Ok);
+  RETURN 0
+END main;
+END Main.

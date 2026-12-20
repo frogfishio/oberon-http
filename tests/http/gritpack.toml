@@ -1,0 +1,11 @@
+[package]
+name = "@oberon/test-http"
+version = "0.1.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Incremental request conformance."
+files = ["src/**"]
+
+[dependencies]
+"@oberon/stdlib" = "=1.0.0"
+"@oberon/http" = "0.1.0"

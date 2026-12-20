@@ -1,0 +1,70 @@
+MODULE HTTP;
+
+PROCEDURE White(ch: INTEGER): BOOLEAN;
+BEGIN RETURN (ch = 32) OR (ch = 9) END White;
+
+PROCEDURE Lower(ch: INTEGER): INTEGER;
+BEGIN
+  IF (ch >= 65) & (ch <= 90) THEN INC(ch, 32) END;
+  RETURN ch
+END Lower;
+
+PROCEDURE Token(ch: INTEGER): BOOLEAN;
+BEGIN
+  RETURN ((ch >= 48) & (ch <= 57)) OR ((ch >= 65) & (ch <= 90))
+      OR ((ch >= 97) & (ch <= 122)) OR (ch = 33) OR ((ch >= 35) & (ch <= 39))
+      OR (ch = 42) OR (ch = 43) OR (ch = 45) OR (ch = 46)
+      OR ((ch >= 94) & (ch <= 96)) OR (ch = 124) OR (ch = 126)
+END Token;
+
+(* Compare ASCII in blocks of up to eight bytes, without creating a
+   managed literal for each field. Length and every byte must match. *)
+PROCEDURE Named(data: ARRAY OF BYTE; start, count, kind: INTEGER): BOOLEAN;
+VAR a, b, c, n, i, ch, expected: INTEGER; ok, exact: BOOLEAN;
+BEGIN
+  IF kind = HostName THEN
+    (* host *) n := 4; a := 686F7374H
+  ELSIF kind = LengthName THEN
+    (* content-length *) n := 14; a := 636F6E74656E742DH; b := 6C656E677468H
+  ELSIF kind = TransferName THEN
+    (* transfer-encoding *) n := 17; a := 7472616E73666572H; b := 2D656E636F64696EH; c := 67H
+  ELSIF kind = ConnectionName THEN
+    (* connection *) n := 10; a := 636F6E6E65637469H; b := 6F6EH
+  ELSIF kind = CloseName THEN
+    (* close *) n := 5; a := 636C6F7365H
+  ELSIF kind = ChunkedName THEN
+    (* chunked *) n := 7; a := 6368756E6B6564H
+  ELSIF kind = OptionsName THEN
+    (* OPTIONS *) n := 7; a := 4F5054494F4E53H
+  ELSIF kind = VersionName THEN
+    (* HTTP/1.1 *) n := 8; a := 485454502F312E31H
+  ELSIF kind = TrailerName THEN
+    (* trailer *) n := 7; a := 747261696C6572H
+  ELSIF kind = UpgradeName THEN
+    (* upgrade *) n := 7; a := 75706772616465H
+  ELSIF kind = ExpectName THEN
+    (* expect *) n := 6; a := 657870656374H
+  ELSIF kind = TEName THEN
+    (* te *) n := 2; a := 7465H
+  ELSIF kind = ConnectName THEN
+    (* CONNECT *) n := 7; a := 434F4E4E454354H
+  ELSIF kind = KeepAliveName THEN
+    (* keep-alive *) n := 10; a := 6B6565702D616C69H; b := 7665H
+  ELSIF kind = ProxyConnectionName THEN
+    (* proxy-connection *) n := 16; a := 70726F78792D636FH; b := 6E6E656374696F6EH
+  ELSE n := -1
+  END;
+  exact := (kind = OptionsName) OR (kind = VersionName) OR (kind = ConnectName);
+  ok := count = n; i := count;
+  WHILE ok & (i > 0) DO
+    DEC(i); ch := data[start + i];
+    IF ~exact THEN ch := Lower(ch) END;
+    IF i < 8 THEN expected := a MOD 256; a := ASR(a, 8)
+    ELSIF i < 16 THEN expected := b MOD 256; b := ASR(b, 8)
+    ELSE expected := c MOD 256; c := ASR(c, 8)
+    END;
+    ok := ch = expected
+  END;
+  RETURN ok
+END Named;
+END HTTP.

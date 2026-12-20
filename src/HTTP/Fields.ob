@@ -1,0 +1,69 @@
+MODULE HTTP;
+IMPORT Bytes;
+
+PROCEDURE Method*(p: Parser; VAR part: Bytes.Range): BOOLEAN;
+BEGIN
+  IF p.ready THEN part := p.method END;
+  RETURN p.ready
+END Method;
+
+PROCEDURE Target*(p: Parser; VAR part: Bytes.Range): BOOLEAN;
+BEGIN
+  IF p.ready THEN part := p.target END;
+  RETURN p.ready
+END Target;
+
+PROCEDURE HeaderCount*(p: Parser): INTEGER;
+VAR count: INTEGER;
+BEGIN
+  IF p.ready THEN count := p.fieldCount ELSE count := 0 END;
+  RETURN count
+END HeaderCount;
+
+PROCEDURE HeaderAt*(p: Parser; index: INTEGER; VAR name, value: Bytes.Range): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := p.ready & (index >= 0) & (index < p.fieldCount);
+  IF ok THEN name := p.fields[index].name; value := p.fields[index].value END;
+  RETURN ok
+END HeaderAt;
+
+PROCEDURE Header*(p: Parser; name: ARRAY OF BYTE; count, occurrence: INTEGER; VAR value: Bytes.Range): BOOLEAN;
+VAR i, j: INTEGER; part: Bytes.Range; found: BOOLEAN;
+BEGIN
+  i := 0; found := FALSE;
+  WHILE p.ready & (count > 0) & (count <= LEN(name)) & (occurrence >= 0) & (i < p.fieldCount) & ~found DO
+    part := p.fields[i].name;
+    IF part.count = count THEN
+      j := 0;
+      WHILE (j < part.count) & (Lower(p.head[part.start + j]) = Lower(name[j])) DO INC(j) END;
+      IF j = part.count THEN
+        IF occurrence = 0 THEN value := p.fields[i].value; found := TRUE
+        ELSE DEC(occurrence)
+        END
+      END
+    END;
+    INC(i)
+  END;
+  RETURN found
+END Header;
+
+PROCEDURE Copy*(p: Parser; part: Bytes.Range; VAR dst: ARRAY OF BYTE; start: INTEGER): BOOLEAN;
+BEGIN
+  RETURN p.ready & Bytes.ValidRange(p.used, part.start, part.count)
+         & Bytes.Copy(p.head, part.start, part.count, dst, start)
+END Copy;
+
+PROCEDURE ContentLength*(p: Parser): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF p.ready & p.hasLength THEN n := p.length ELSE n := -1 END;
+  RETURN n
+END ContentLength;
+
+PROCEDURE Chunked*(p: Parser): BOOLEAN;
+BEGIN RETURN p.ready & p.chunked END Chunked;
+
+PROCEDURE KeepAlive*(p: Parser): BOOLEAN;
+BEGIN RETURN p.ready & ~p.close END KeepAlive;
+END HTTP.

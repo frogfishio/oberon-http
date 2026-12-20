@@ -1,0 +1,128 @@
+module HTTP::Bosun.
+use Bosun::Tasks.
+
+export check -> Text [
+  run named: "pack" program: "gritpack" args: #( "pack", "--output", ".bosun/http.capsule" ) timeout: 1min.
+  ret "check".
+].
+
+client compiler: Text scratch: Text stdlib: Text mode: Text profile: Text fault: Text -> Text [
+  run named: "profile" program: "test" args: #( profile, "=", "request-debug", "-o", profile, "=", "request-optimized", "-o", profile, "=", "responses-debug", "-o", profile, "=", "responses-optimized", "-o", profile, "=", "ring-heap-free", "-o", profile, "=", "large-heap-free", "-o", profile, "=", "loopback-debug", "-o", profile, "=", "wrong-debug" ) timeout: 5s.
+  run named: "stdlib identity" program: "sh" args: #( "tests/http/verify-stdlib.sh", stdlib, mode ) after: #( "profile" ) timeout: 30s.
+  work := scratch append: "/work". lib := work append: "/oberon-http". dep := work append: "/oberon-stdlib".
+  app := work append: "/http". src := app append: "/src". exe := work append: "/http-test".
+  run named: "fresh" program: "mkdir" args: #( work ) after: #( "stdlib identity" ) timeout: 5s.
+  run named: "members" program: "mkdir" args: #( lib, dep, app, src ) after: #( "fresh" ) timeout: 5s.
+  run named: "library" program: "cp" args: #( "-R", "src", "gritpack.toml", "README.md", "LICENSE", lib ) after: #( "members" ) timeout: 10s.
+  run named: "stdlib" program: "cp" args: #( "-R", (stdlib append: "/src"), (stdlib append: "/gritpack.toml"), (stdlib append: "/README.md"), (stdlib append: "/LICENSE"), dep ) after: #( "library" ) timeout: 15s.
+  run named: "manifest" program: "cp" args: #( "tests/http/gritpack.toml", app ) after: #( "stdlib" ) timeout: 5s.
+  source := "tests/http/src/Main.ob".
+  (profile = "responses-debug") ifTrue: [ source := "tests/http/Responses.ob" ].
+  (profile = "responses-optimized") ifTrue: [ source := "tests/http/Responses.ob" ].
+  (profile = "ring-heap-free") ifTrue: [ source := "tests/http/Ring.ob" ].
+  (profile = "large-heap-free") ifTrue: [ source := "tests/http/Large.ob" ].
+  (profile = "loopback-debug") ifTrue: [ source := "tests/http/Loopback.ob" ].
+  run named: "client" program: "cp" args: #( source, (src append: "/Main.ob") ) after: #( "manifest" ) timeout: 5s.
+  before := "client".
+  (profile = "wrong-debug") ifTrue: [
+    run named: "wrong oracle" program: "sh" args: #( "tests/http/plant.sh", (src append: "/Main.ob"), "H.ContentLength(p) = 5", "H.ContentLength(p) = 6" ) after: #( before ) timeout: 5s.
+    before := "wrong oracle".
+  ].
+  (fault = "request-length") ifTrue: [
+    run named: "request target" program: "test" args: #( profile, "=", "request-debug", "-o", profile, "=", "request-optimized" ) after: #( before ) timeout: 5s.
+    run named: "request mutation" program: "sh" args: #( "tests/http/plant.sh", (lib append: "/src/HTTP/Fields.ob"), "n := p.length ELSE n := -1", "n := p.length + 1 ELSE n := -1" ) after: #( "request target" ) timeout: 5s.
+    before := "request mutation".
+  ].
+  (fault = "response-length") ifTrue: [
+    run named: "response target" program: "test" args: #( profile, "=", "responses-debug", "-o", profile, "=", "responses-optimized" ) after: #( before ) timeout: 5s.
+    run named: "response mutation" program: "sh" args: #( "tests/http/plant.sh", (lib append: "/src/HTTP/ResponseBody.ob"), "count > w.remaining", "count >= w.remaining" ) after: #( "response target" ) timeout: 5s.
+    before := "response mutation".
+  ].
+  (fault = "backpressure") ifTrue: [
+    run named: "backpressure target" program: "test" args: #( profile, "=", "large-heap-free" ) after: #( before ) timeout: 5s.
+    run named: "backpressure mutation" program: "sh" args: #( "tests/http/plant.sh", (lib append: "/src/HTTP/Writer.ob"), "code := B.Writable(output, part);", "code := B.Writable(output, part); IF code = IO.WouldBlock THEN code := IO.End END;" ) after: #( "backpressure target" ) timeout: 5s.
+    before := "backpressure mutation".
+  ].
+  run named: "workspace" program: "gritpack" args: #( "workspace", "init", "--path", work ) after: #( before ) timeout: 30s.
+  run named: "source graph" program: "sh" args: #( "tests/http/graph.sh", work, (scratch append: "/graph.json") ) after: #( "workspace" ) timeout: 60s.
+  flags := #( "build", work, "-o", exe ).
+  (profile = "ring-heap-free") ifTrue: [ flags := ((flags push: "-O") push: "--heap") push: "none" ].
+  (profile = "large-heap-free") ifTrue: [ flags := ((flags push: "-O") push: "--heap") push: "none" ].
+  (profile = "request-debug") ifTrue: [ flags := flags push: "--heap-stats" ].
+  (profile = "responses-debug") ifTrue: [ flags := flags push: "--heap-stats" ].
+  (profile = "request-optimized") ifTrue: [ flags := (flags push: "--heap-stats") push: "-O" ].
+  (profile = "responses-optimized") ifTrue: [ flags := (flags push: "--heap-stats") push: "-O" ].
+  (profile = "loopback-debug") ifTrue: [ flags := flags push: "--heap-stats" ].
+  (profile = "wrong-debug") ifTrue: [ flags := flags push: "--heap-stats" ].
+  run named: "build" program: compiler args: flags after: #( "source graph" ) timeout: 2min.
+  run named: "identity" program: "sha256sum" args: #( compiler, exe, (scratch append: "/graph.json") ) after: #( "build" ) timeout: 10s.
+  run named: "public client" program: "sh" args: #( "tests/http/run.sh", exe, profile, (scratch append: "/client.log") ) after: #( "identity" ) timeout: 60s.
+  ret "client".
+].
+
+export test compiler: Text scratch: Text stdlib: Text mode: Text profile: Text -> Text [
+  ret client compiler: compiler scratch: scratch stdlib: stdlib mode: mode profile: profile fault: "".
+].
+export mutate compiler: Text scratch: Text stdlib: Text mode: Text profile: Text fault: Text -> Text [
+  run named: "fault" program: "test" args: #( fault, "=", "request-length", "-o", fault, "=", "response-length", "-o", fault, "=", "backpressure" ) timeout: 5s.
+  ret client compiler: compiler scratch: scratch stdlib: stdlib mode: mode profile: profile fault: fault.
+].
+;; Install into a fresh consumer and run the example.
+export install compiler: Text scratch: Text hub: Text ca: Text path: Text -> Text [
+  root := projectPath of: ".".
+  base := scratch append: "/staging".
+  app := base append: "/client".
+  envpath := "PATH=" append: path.
+  home := "HOME=" append: (base append: "/first-home").
+  gp := "GRITPACK_HOME=" append: (base append: "/first-gp").
+  cache := "XDG_CACHE_HOME=" append: (base append: "/first-cache").
+  run named: "fresh" program: "mkdir" args: #( base ) timeout: 10s.
+  run named: "directories" program: "mkdir" args: #( app, (app append: "/src"), (base append: "/first-home"), (base append: "/first-gp"), (base append: "/first-cache") ) after: #( "fresh" ) timeout: 10s.
+  run named: "manifest" program: "cp" args: #( "examples/gritpack.toml", (app append: "/gritpack.toml") ) after: #( "directories" ) timeout: 10s.
+  run named: "install" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, "gritpack", "add", "@oberon/http", "=0.1.0", "--hub", hub, "--ca", ca ) after: #( "manifest" ) timeout: 2min.
+  run named: "verify" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, "gritpack", "verify" ) after: #( "install" ) timeout: 30s.
+  run named: "lock digest" program: "awk" args: #( "-v", ("capsule=" append: (root append: "/.bosun/http.capsule")), "-v", ("output=" append: (base append: "/capsule.sha256")), "-f", "tests/staging-lock.awk", (app append: "/gritpack.lock") ) after: #( "verify" ) timeout: 10s.
+  run named: "capsule" program: "sha256sum" args: #( "-c", (base append: "/capsule.sha256") ) after: #( "lock digest" ) timeout: 10s.
+  run named: "compare README.md" program: "diff" args: #( "-r", "README.md", (app append: "/packages/@oberon/http/README.md") ) after: #( "capsule" ) timeout: 10s.
+  run named: "compare LICENSE" program: "diff" args: #( "-r", "LICENSE", (app append: "/packages/@oberon/http/LICENSE") ) after: #( "compare README.md" ) timeout: 10s.
+  run named: "compare gritpack.toml" program: "diff" args: #( "-r", "gritpack.toml", (app append: "/packages/@oberon/http/gritpack.toml") ) after: #( "compare LICENSE" ) timeout: 10s.
+  run named: "compare src" program: "diff" args: #( "-r", "src", (app append: "/packages/@oberon/http/src") ) after: #( "compare gritpack.toml" ) timeout: 10s.
+  run named: "save lock" program: "cp" args: #( (app append: "/gritpack.lock"), (base append: "/original.lock") ) after: #( "compare src" ) timeout: 10s.
+  run named: "save packages" program: "cp" args: #( "-R", (app append: "/packages"), (base append: "/first-packages") ) after: #( "save lock" ) timeout: 10s.
+  run named: "example source" program: "cp" args: #( "examples/Main.ob", (app append: "/src/Main.ob") ) after: #( "save packages" ) timeout: 10s.
+  run named: "readme example" program: "awk" args: #( "-v", ("output=" append: (base append: "/readme.ob")), "-f", "tests/staging-example.awk", "README.md" ) after: #( "example source" ) timeout: 10s.
+  run named: "compare example" program: "cmp" args: #( (base append: "/readme.ob"), (app append: "/src/Main.ob") ) after: #( "readme example" ) timeout: 10s.
+  run named: "build" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, compiler, "build", ".", "-O", "--heap", "none", "-o", (base append: "/first-demo") ) after: #( "compare example" ) timeout: 2min.
+  run named: "identity" program: "sha256sum" args: #( compiler, (base append: "/first-demo"), (app append: "/gritpack.lock") ) after: #( "build" ) timeout: 10s.
+  run named: "example" program: (base append: "/first-demo") args: (List empty: Text) after: #( "identity" ) timeout: 30s.
+  ret "install".
+].
+
+
+;; Restore the same lock into empty caches and run the example.
+export restore compiler: Text scratch: Text hub: Text ca: Text path: Text -> Text [
+  root := projectPath of: ".".
+  base := scratch append: "/staging".
+  app := base append: "/cold-client".
+  envpath := "PATH=" append: path.
+  home := "HOME=" append: (base append: "/cold-home").
+  gp := "GRITPACK_HOME=" append: (base append: "/cold-gp").
+  cache := "XDG_CACHE_HOME=" append: (base append: "/cold-cache").
+  run named: "fresh cold directories" program: "mkdir" args: #( app, (base append: "/cold-home"), (base append: "/cold-gp"), (base append: "/cold-cache") ) timeout: 10s.
+  run named: "copy consumer" program: "cp" args: #( "-R", (base append: "/client/src"), (base append: "/client/gritpack.toml"), app ) after: #( "fresh cold directories" ) timeout: 10s.
+  run named: "copy lock" program: "cp" args: #( (base append: "/original.lock"), (app append: "/gritpack.lock") ) after: #( "copy consumer" ) timeout: 10s.
+  run named: "restore" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, "gritpack", "sync", "--frozen", "--hub", hub, "--ca", ca ) after: #( "copy lock" ) timeout: 2min.
+  run named: "verify" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, "gritpack", "verify" ) after: #( "restore" ) timeout: 30s.
+  run named: "lock digest" program: "awk" args: #( "-v", ("capsule=" append: (root append: "/.bosun/http.capsule")), "-v", ("output=" append: (base append: "/capsule.sha256")), "-f", "tests/staging-lock.awk", (app append: "/gritpack.lock") ) after: #( "verify" ) timeout: 10s.
+  run named: "capsule" program: "sha256sum" args: #( "-c", (base append: "/capsule.sha256") ) after: #( "lock digest" ) timeout: 10s.
+  run named: "compare README.md" program: "diff" args: #( "-r", "README.md", (app append: "/packages/@oberon/http/README.md") ) after: #( "capsule" ) timeout: 10s.
+  run named: "compare LICENSE" program: "diff" args: #( "-r", "LICENSE", (app append: "/packages/@oberon/http/LICENSE") ) after: #( "compare README.md" ) timeout: 10s.
+  run named: "compare gritpack.toml" program: "diff" args: #( "-r", "gritpack.toml", (app append: "/packages/@oberon/http/gritpack.toml") ) after: #( "compare LICENSE" ) timeout: 10s.
+  run named: "compare src" program: "diff" args: #( "-r", "src", (app append: "/packages/@oberon/http/src") ) after: #( "compare gritpack.toml" ) timeout: 10s.
+  run named: "same lock" program: "cmp" args: #( (base append: "/original.lock"), (app append: "/gritpack.lock") ) after: #( "compare src" ) timeout: 10s.
+  run named: "same packages" program: "diff" args: #( "-r", (base append: "/first-packages"), (app append: "/packages") ) after: #( "same lock" ) timeout: 10s.
+  run named: "build" program: "env" args: #( "-i", "-C", app, envpath, home, gp, cache, compiler, "build", ".", "-O", "--heap", "none", "-o", (base append: "/cold-demo") ) after: #( "same packages" ) timeout: 2min.
+  run named: "identity" program: "sha256sum" args: #( compiler, (base append: "/cold-demo"), (app append: "/gritpack.lock") ) after: #( "build" ) timeout: 10s.
+  run named: "example" program: (base append: "/cold-demo") args: (List empty: Text) after: #( "identity" ) timeout: 30s.
+  ret "restore".
+].

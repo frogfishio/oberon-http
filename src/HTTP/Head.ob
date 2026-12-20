@@ -1,0 +1,231 @@
+MODULE HTTP;
+
+PROCEDURE HeadDigit(c: INTEGER): BOOLEAN;
+BEGIN RETURN (c >= 48) & (c <= 57) END HeadDigit;
+
+PROCEDURE HeadHex(c: INTEGER): BOOLEAN;
+BEGIN RETURN HeadDigit(c) OR ((Lower(c) >= 97) & (Lower(c) <= 102)) END HeadHex;
+
+PROCEDURE HeadLetter(c: INTEGER): BOOLEAN;
+BEGIN RETURN (Lower(c) >= 97) & (Lower(c) <= 122) END HeadLetter;
+
+(* Origin-form permits pchar, slash and the query delimiter. Keep escapes
+   encoded so a later URI layer decides how to interpret them. *)
+PROCEDURE Origin(data: ARRAY OF BYTE; pos, stop: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN; c: INTEGER;
+BEGIN
+  ok := (pos < stop) & (data[pos] = 47);
+  WHILE ok & (pos < stop) DO
+    c := data[pos]; INC(pos);
+    IF c = 37 THEN
+      ok := (pos + 2 <= stop) & HeadHex(data[pos]) & HeadHex(data[pos + 1]);
+      INC(pos, 2)
+    ELSE
+      ok := HeadLetter(c) OR HeadDigit(c) OR (c = 33) OR (c = 36) OR (c = 38)
+            OR ((c >= 39) & (c <= 47)) OR (c = 58) OR (c = 59) OR (c = 61)
+            OR (c = 63) OR (c = 64) OR (c = 95) OR (c = 126)
+    END
+  END;
+  RETURN ok
+END Origin;
+
+PROCEDURE RequestLine(VAR p: Parser; stop: INTEGER): INTEGER;
+VAR i, target, status: INTEGER; valid: BOOLEAN;
+BEGIN
+  i := 0; status := Malformed;
+  WHILE (i < stop) & Token(p.head[i]) DO INC(i) END;
+  IF (i > 0) & (i < stop) & (p.head[i] = 32) THEN
+    p.method.start := 0; p.method.count := i;
+    INC(i); target := i;
+    WHILE (i < stop) & (p.head[i] # 32) DO INC(i) END;
+    valid := Origin(p.head, target, i)
+             OR ((i = target + 1) & (p.head[target] = 42)
+                 & Named(p.head, 0, p.method.count, OptionsName));
+    IF Named(p.head, 0, p.method.count, ConnectName) THEN status := Unsupported
+    ELSIF valid & (i < stop) THEN
+      p.target.start := target; p.target.count := i - target; INC(i);
+      IF Named(p.head, i, stop - i, VersionName) THEN status := NeedMore
+      ELSIF (stop - i = 8) & (p.head[i] = 72) & (p.head[i + 1] = 84)
+            & (p.head[i + 2] = 84) & (p.head[i + 3] = 80) & (p.head[i + 4] = 47)
+            & HeadDigit(p.head[i + 5]) & (p.head[i + 6] = 46) & HeadDigit(p.head[i + 7]) THEN
+        status := Unsupported
+      END
+    END
+  END;
+  RETURN status
+END RequestLine;
+
+(* Check literals directly in the retained bytes. No temporary STRING. *)
+PROCEDURE HostFour(data: ARRAY OF BYTE; pos, stop: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN; parts, start, value: INTEGER;
+BEGIN
+  ok := TRUE; parts := 0;
+  WHILE ok & (parts < 4) DO
+    start := pos; value := 0;
+    WHILE (pos < stop) & HeadDigit(data[pos]) & (pos - start < 3) DO
+      value := value * 10 + data[pos] - 48; INC(pos)
+    END;
+    INC(parts);
+    ok := (pos > start) & (value <= 255) & ((pos = start + 1) OR (data[start] # 48));
+    IF parts < 4 THEN ok := ok & (pos < stop) & (data[pos] = 46); INC(pos) END
+  END;
+  RETURN ok & (pos = stop)
+END HostFour;
+
+PROCEDURE HostSix(data: ARRAY OF BYTE; pos, stop: INTEGER): BOOLEAN;
+VAR ok, gap: BOOLEAN; groups, start: INTEGER;
+BEGIN
+  groups := 0; gap := FALSE; ok := pos < stop;
+  IF ok & (data[pos] = 58) THEN
+    gap := (pos + 1 < stop) & (data[pos + 1] = 58); ok := gap; INC(pos, 2)
+  END;
+  WHILE ok & (pos < stop) DO
+    start := pos;
+    WHILE (pos < stop) & HeadHex(data[pos]) DO INC(pos) END;
+    IF (pos < stop) & (data[pos] = 46) THEN
+      ok := HostFour(data, start, stop); INC(groups, 2); pos := stop
+    ELSE
+      ok := (pos > start) & (pos - start <= 4); INC(groups);
+      IF ok & (pos < stop) THEN
+        ok := (data[pos] = 58) & (pos + 1 < stop); INC(pos);
+        IF ok & (data[pos] = 58) THEN ok := ~gap; gap := TRUE; INC(pos) END
+      END
+    END
+  END;
+  RETURN ok & ((gap & (groups < 8)) OR (~gap & (groups = 8)))
+END HostSix;
+
+PROCEDURE HostLabels(data: ARRAY OF BYTE; pos, stop: INTEGER): BOOLEAN;
+VAR first, label, c, dots: INTEGER; ok, numeric: BOOLEAN;
+BEGIN
+  first := pos; dots := 0; numeric := TRUE;
+  IF (pos < stop) & (data[stop - 1] = 46) THEN DEC(stop) END;
+  ok := (pos < stop) & (stop - pos <= 253);
+  WHILE ok & (pos < stop) DO
+    label := pos;
+    WHILE ok & (pos < stop) & (data[pos] # 46) DO
+      c := data[pos]; numeric := numeric & HeadDigit(c);
+      ok := HeadLetter(c) OR HeadDigit(c) OR ((pos > label) & (c = 45)); INC(pos)
+    END;
+    ok := ok & (pos > label) & (pos - label <= 63) & (data[pos - 1] # 45);
+    IF pos < stop THEN INC(pos); INC(dots); ok := ok & (pos < stop) END
+  END;
+  IF ok & numeric & (dots > 0) THEN ok := HostFour(data, first, stop) END;
+  RETURN ok
+END HostLabels;
+
+PROCEDURE HostAuthority(data: ARRAY OF BYTE; first, stop: INTEGER): BOOLEAN;
+VAR i, port: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := first;
+  IF (i < stop) & (data[i] = 91) THEN
+    INC(i);
+    WHILE (i < stop) & (data[i] # 93) DO INC(i) END;
+    ok := (i < stop) & HostSix(data, first + 1, i); INC(i)
+  ELSE
+    WHILE (i < stop) & (data[i] # 58) DO INC(i) END;
+    ok := HostLabels(data, first, i)
+  END;
+  IF ok & (i < stop) THEN
+    ok := (data[i] = 58) & (i + 1 < stop); INC(i); port := 0;
+    WHILE ok & (i < stop) DO
+      port := port * 10 + data[i] - 48;
+      ok := HeadDigit(data[i]) & (port <= 65535); INC(i)
+    END
+  END;
+  RETURN ok
+END HostAuthority;
+
+PROCEDURE HeadLength(VAR p: Parser; i, stop: INTEGER): INTEGER;
+VAR n, d, status: INTEGER;
+BEGIN
+  status := NeedMore; n := 0;
+  IF p.hasLength OR p.chunked OR (i = stop) THEN status := Malformed END;
+  WHILE (status = NeedMore) & (i < stop) DO
+    d := p.head[i] - 48;
+    IF (d < 0) OR (d > 9) THEN status := Malformed
+    ELSIF n > (9223372036854775807 - d) DIV 10 THEN status := TooLarge
+    ELSE n := n * 10 + d
+    END;
+    INC(i)
+  END;
+  IF status = NeedMore THEN p.hasLength := TRUE; p.length := n END;
+  RETURN status
+END HeadLength;
+
+PROCEDURE ConnectionList(VAR p: Parser; i, stop: INTEGER): BOOLEAN;
+VAR start, count: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := i < stop;
+  WHILE ok & (i < stop) DO
+    WHILE (i < stop) & White(p.head[i]) DO INC(i) END;
+    start := i;
+    WHILE (i < stop) & Token(p.head[i]) DO INC(i) END;
+    count := i - start;
+    ok := (count > 0) & ~Named(p.head, start, count, HostName)
+          & ~Named(p.head, start, count, LengthName)
+          & ~Named(p.head, start, count, TransferName)
+          & ~Named(p.head, start, count, TrailerName)
+          & ~Named(p.head, start, count, ConnectionName);
+    IF Named(p.head, start, count, CloseName) THEN p.close := TRUE END;
+    WHILE (i < stop) & White(p.head[i]) DO INC(i) END;
+    IF i < stop THEN ok := ok & (p.head[i] = 44) & (i + 1 < stop); INC(i) END
+  END;
+  RETURN ok
+END ConnectionList;
+
+PROCEDURE HeadField(VAR p: Parser; start, stop: INTEGER): INTEGER;
+VAR i, count, first, status: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := start; status := Malformed;
+  WHILE (i < stop) & Token(p.head[i]) DO INC(i) END;
+  count := i - start;
+  IF (count > 0) & (i < stop) & (p.head[i] = 58) THEN
+    INC(i);
+    WHILE (i < stop) & White(p.head[i]) DO INC(i) END;
+    first := i;
+    WHILE (stop > first) & White(p.head[stop - 1]) DO DEC(stop) END;
+    ok := TRUE;
+    WHILE ok & (i < stop) DO
+      ok := ((p.head[i] >= 32) & (p.head[i] # 127)) OR (p.head[i] = 9); INC(i)
+    END;
+    IF ok THEN
+      status := NeedMore;
+      IF Named(p.head, start, count, HostName) THEN
+        IF p.host OR ~HostAuthority(p.head, first, stop) THEN status := Malformed
+        ELSE p.host := TRUE END
+      ELSIF Named(p.head, start, count, LengthName) THEN
+        status := HeadLength(p, first, stop)
+      ELSIF Named(p.head, start, count, TransferName) THEN
+        IF p.chunked OR p.hasLength OR (first = stop) THEN status := Malformed
+        ELSIF Named(p.head, first, stop - first, ChunkedName) THEN p.chunked := TRUE
+        ELSE status := Unsupported END
+      ELSIF Named(p.head, start, count, UpgradeName) THEN status := Unsupported
+      ELSIF Named(p.head, start, count, ConnectionName) THEN
+        IF ~ConnectionList(p, first, stop) THEN status := Malformed END
+      END
+    END;
+    IF status = NeedMore THEN
+      i := p.fieldCount;
+      p.fields[i].name.start := start; p.fields[i].name.count := count;
+      p.fields[i].value.start := first; p.fields[i].value.count := stop - first;
+      INC(p.fieldCount)
+    END
+  END;
+  RETURN status
+END HeadField;
+
+PROCEDURE HeadLine(VAR p: Parser; start, count: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF count > MaxLine THEN status := TooLarge
+  ELSIF start = 0 THEN status := RequestLine(p, count)
+  ELSIF count = 0 THEN
+    IF p.host THEN status := Headers ELSE status := Malformed END
+  ELSIF p.fieldCount >= MaxFields THEN status := TooLarge
+  ELSE status := HeadField(p, start, start + count)
+  END;
+  RETURN status
+END HeadLine;
+
+END HTTP.

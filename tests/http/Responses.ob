@@ -1,0 +1,198 @@
+MODULE Main;
+IMPORT H := HTTP, T := HTTP.Text, IO;
+
+CONST Max = 9223372036854775807;
+
+(* A guarded output window starts at a nonzero offset. Check the exact
+   spelling, framing, progress and retained suffix after every pull. *)
+PROCEDURE Drain(VAR w: H.Writer; expected: STRING; window: INTEGER);
+VAR dst: ARRAY 260 OF BYTE; n, i, pos, left: INTEGER;
+BEGIN
+  left := LEN(expected); ASSERT(H.Pending(w) = left);
+  ASSERT(H.Pull(w, dst, LEN(dst), 0, n) = IO.Ok); ASSERT(n = 0);
+  ASSERT(H.Pull(w, dst, 1, Max, n) = H.InvalidRange); ASSERT(n = 0);
+  ASSERT(H.Pending(w) = left);
+  WHILE left > 0 DO
+    dst[0] := 91; dst[window + 1] := 93;
+    ASSERT(H.Pull(w, dst, 1, window, n) = IO.Ok);
+    ASSERT((n > 0) & (n <= left) & (n <= window));
+    ASSERT((dst[0] = 91) & (dst[window + 1] = 93));
+    FOR i := 0 TO n - 1 DO ASSERT(dst[i + 1] = ORD(expected[pos + i])) END;
+    INC(pos, n); DEC(left, n); ASSERT(H.Pending(w) = left);
+    IF left > 0 THEN ASSERT(~H.Sent(w)) END
+  END
+END Drain;
+
+PROCEDURE Finished(VAR w: H.Writer);
+VAR data: ARRAY 1 OF BYTE; n: INTEGER;
+BEGIN
+  ASSERT(H.Sent(w)); ASSERT(H.Pending(w) = 0);
+  ASSERT(H.EndResponse(w) = H.BadState);
+  ASSERT(H.Write(w, data, 0, 1, n) = H.BadState); ASSERT(n = 0);
+  ASSERT(H.Pull(w, data, 0, 1, n) = IO.End); ASSERT(n = 0);
+  ASSERT(H.Pull(w, data, 0, 1, n) = IO.End); ASSERT(n = 0)
+END Finished;
+
+PROCEDURE Payload(VAR w: H.Writer; bytes, wire: STRING; window: INTEGER);
+VAR data: ARRAY 32 OF BYTE; n, i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(bytes) - 1 DO data[i + 1] := ORD(bytes[i]) END;
+  ASSERT(H.Write(w, data, 1, LEN(bytes), n) = IO.Ok); ASSERT(n = LEN(bytes));
+  FOR i := 0 TO LEN(data) - 1 DO data[i] := 42 END;
+  ASSERT(H.EndResponse(w) = IO.WouldBlock);
+  ASSERT(H.Write(w, data, 0, 1, n) = IO.WouldBlock); ASSERT(n = 0);
+  Drain(w, wire, window)
+END Payload;
+
+PROCEDURE Replay;
+VAR w: H.Writer; data: ARRAY 18 OF BYTE; n, window: INTEGER;
+    fixed, chunked: STRING;
+BEGIN
+  fixed := "HTTP/1.1 201 Created\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nContent-Length: 5\r\n\r\n";
+  chunked := "HTTP/1.1 200 OK\r\nX-Tag: response\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+  FOR window := 1 TO LEN(chunked) + 1 DO
+    ASSERT(H.StartFixed(w, 201, 5, FALSE) = IO.Ok);
+    ASSERT(T.AddHeader(w, "Set-Cookie", "a=1") = IO.Ok);
+    ASSERT(T.AddHeader(w, "Set-Cookie", "b=2") = IO.Ok);
+    ASSERT(H.EndHeaders(w) = IO.Ok);
+    ASSERT(H.Write(w, data, 0, 1, n) = IO.WouldBlock); ASSERT(n = 0);
+    ASSERT(H.EndResponse(w) = IO.WouldBlock);
+    Drain(w, fixed, window);
+    ASSERT(H.Pull(w, data, 0, 1, n) = IO.WouldBlock); ASSERT(n = 0);
+    ASSERT(H.Write(w, data, LEN(data), 0, n) = IO.Ok); ASSERT(n = 0);
+    ASSERT(H.Write(w, data, -1, 1, n) = H.InvalidRange); ASSERT(n = 0);
+    ASSERT(H.Write(w, data, 1, Max, n) = H.InvalidRange); ASSERT(n = 0);
+    ASSERT(H.Write(w, data, 0, 6, n) = H.LengthMismatch); ASSERT(n = 0);
+    ASSERT(H.Pending(w) = 0);
+    Payload(w, "A\0", "A\0", window);
+    ASSERT(H.EndResponse(w) = H.LengthMismatch);
+    ASSERT(H.Write(w, data, 0, 4, n) = H.LengthMismatch); ASSERT(n = 0);
+    Payload(w, "ÿBC", "ÿBC", window);
+    ASSERT(H.Write(w, data, 0, 1, n) = H.LengthMismatch); ASSERT(n = 0);
+    ASSERT(H.EndResponse(w) = IO.Ok); Finished(w);
+
+    ASSERT(H.StartChunked(w, 200, TRUE) = IO.Ok);
+    ASSERT(T.AddHeader(w, "X-Tag", "response") = IO.Ok);
+    ASSERT(H.EndHeaders(w) = IO.Ok); Drain(w, chunked, window);
+    ASSERT(H.Write(w, data, 0, 0, n) = IO.Ok); ASSERT((n = 0) & (H.Pending(w) = 0));
+    Payload(w, "0123456789", "a\r\n0123456789\r\n", window);
+    Payload(w, "A\0ÿ\r\n", "5\r\nA\0ÿ\r\n\r\n", window);
+    ASSERT(H.EndResponse(w) = IO.Ok); ASSERT(~H.Sent(w));
+    ASSERT(H.EndResponse(w) = H.BadState);
+    ASSERT(H.StartChunked(w, 200, FALSE) = H.BadState);
+    ASSERT(H.Write(w, data, 0, 1, n) = H.BadState); ASSERT(n = 0);
+    Drain(w, "0\r\n\r\n", window); Finished(w)
+  END
+END Replay;
+
+PROCEDURE NoPayload(VAR w: H.Writer; expected: STRING);
+VAR data: ARRAY 1 OF BYTE; n: INTEGER;
+BEGIN
+  ASSERT(H.EndHeaders(w) = IO.Ok); Drain(w, expected, 1);
+  ASSERT(H.Write(w, data, 0, 1, n) = H.LengthMismatch); ASSERT(n = 0);
+  ASSERT(H.Pending(w) = 0); ASSERT(H.EndResponse(w) = IO.Ok); Finished(w)
+END NoPayload;
+
+PROCEDURE Modes;
+VAR w: H.Writer; data: ARRAY 1 OF BYTE; n: INTEGER;
+BEGIN
+  ASSERT(~H.Sent(w));
+  ASSERT(H.EndHeaders(w) = H.BadState); ASSERT(H.EndResponse(w) = H.BadState);
+  ASSERT(H.Write(w, data, 0, 1, n) = H.BadState); ASSERT(n = 0);
+  ASSERT(H.Pull(w, data, 0, 1, n) = H.BadState); ASSERT(n = 0);
+  ASSERT(H.StartFixed(w, 200, -1, FALSE) = H.InvalidRange);
+  ASSERT(H.StartFixed(w, 199, 0, FALSE) = H.InvalidRange);
+  ASSERT(H.StartChunked(w, 600, FALSE) = H.InvalidRange);
+  ASSERT(H.StartFixed(w, 204, 0, FALSE) = H.Unsupported);
+  ASSERT(H.StartFixed(w, 205, 1, FALSE) = H.Unsupported);
+  ASSERT(H.StartChunked(w, 304, FALSE) = H.Unsupported);
+  ASSERT(H.StartEmpty(w, 200, FALSE) = H.Unsupported); ASSERT(H.Pending(w) = 0);
+  ASSERT(H.StartFixed(w, 404, 0, TRUE) = IO.Ok);
+  ASSERT(H.StartEmpty(w, 204, FALSE) = H.BadState);
+  ASSERT(H.Pull(w, data, 0, 1, n) = H.BadState); ASSERT(n = 0);
+  ASSERT(H.Write(w, data, 0, 1, n) = H.BadState); ASSERT(n = 0);
+  ASSERT(H.EndResponse(w) = H.BadState);
+  NoPayload(w, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+  ASSERT(H.StartEmpty(w, 204, FALSE) = IO.Ok);
+  NoPayload(w, "HTTP/1.1 204 No Content\r\n\r\n");
+  ASSERT(H.StartEmpty(w, 304, TRUE) = IO.Ok);
+  NoPayload(w, "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n");
+  ASSERT(H.StartHead(w, 200, Max, FALSE) = IO.Ok);
+  NoPayload(w, "HTTP/1.1 200 OK\r\nContent-Length: 9223372036854775807\r\n\r\n");
+  ASSERT(H.StartFixed(w, 599, 0, FALSE) = IO.Ok);
+  NoPayload(w, "HTTP/1.1 599 \r\nContent-Length: 0\r\n\r\n");
+  ASSERT(H.StartChunked(w, 200, FALSE) = IO.Ok);
+  ASSERT(H.EndHeaders(w) = IO.Ok);
+  Drain(w, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", 1);
+  ASSERT(H.EndResponse(w) = IO.Ok); Drain(w, "0\r\n\r\n", 1); Finished(w)
+END Modes;
+
+PROCEDURE Reject(VAR w: H.Writer; name, value: STRING);
+VAR previous, code: INTEGER;
+BEGIN
+  previous := H.Pending(w); code := T.AddHeader(w, name, value);
+  ASSERT(code = H.Malformed);
+  ASSERT(H.Pending(w) = previous)
+END Reject;
+
+PROCEDURE Headers;
+VAR w: H.Writer; name, value: ARRAY 4 OF BYTE;
+BEGIN
+  ASSERT(H.StartFixed(w, 400, 0, FALSE) = IO.Ok);
+  ASSERT(T.AddHeader(w, "X-First", "safe") = IO.Ok);
+  Reject(w, "", "value"); Reject(w, "Bad Field", "value"); Reject(w, "X:", "value");
+  Reject(w, "X\r\nBad", "value"); Reject(w, "X", "ok\r\nBad: 1");
+  Reject(w, "X", "x\ny"); Reject(w, "X", "x\ry"); Reject(w, "X", "ok\0hidden");
+  Reject(w, "X", "a\u{7F}"); Reject(w, "cOnTenT-LengTH", "0");
+  Reject(w, "TRANSFER-ENCODING", "chunked"); Reject(w, "Connection", "keep-alive");
+  Reject(w, "Keep-Alive", "timeout=10"); Reject(w, "Upgrade", "websocket");
+  Reject(w, "Trailer", "X-Trailer"); Reject(w, "TE", "trailers");
+  name[0] := 88; value[0] := 65; value[1] := 66; value[2] := 67;
+  ASSERT(H.AddHeader(w, name, 5, value, 0, 2) = H.InvalidRange);
+  ASSERT(H.AddHeader(w, name, 1, value, 1, Max) = H.InvalidRange);
+  ASSERT(H.AddHeader(w, name, 1, value, -1, 2) = H.InvalidRange);
+  ASSERT(H.AddHeader(w, name, 1, value, 1, 2) = IO.Ok);
+  name[0] := 81; value[1] := 42;
+  ASSERT(H.EndHeaders(w) = IO.Ok); ASSERT(H.EndHeaders(w) = H.BadState);
+  ASSERT(T.AddHeader(w, "X-Late", "ignored") = H.BadState);
+  Drain(w, "HTTP/1.1 400 Bad Request\r\nX-First: safe\r\nX: BC\r\nContent-Length: 0\r\n\r\n", 2);
+  ASSERT(H.EndResponse(w) = IO.Ok); Finished(w)
+END Headers;
+
+PROCEDURE Limits;
+VAR w: H.Writer; name: ARRAY 1 OF BYTE; value: ARRAY H.MaxLine OF BYTE;
+    data: ARRAY H.MaxHead OF BYTE; i, n, room, before: INTEGER;
+BEGIN
+  name[0] := 88;
+  FOR i := 0 TO LEN(value) - 1 DO value[i] := 97 END;
+  ASSERT(H.StartFixed(w, 200, 0, TRUE) = IO.Ok);
+  FOR i := 1 TO H.MaxFields - 2 DO ASSERT(H.AddHeader(w, name, 1, value, 0, 1) = IO.Ok) END;
+  before := H.Pending(w);
+  ASSERT(H.AddHeader(w, name, 1, value, 0, 1) = H.TooLarge); ASSERT(H.Pending(w) = before);
+  ASSERT(H.EndHeaders(w) = IO.Ok);
+  ASSERT(H.Pull(w, data, 0, LEN(data), n) = IO.Ok);
+  ASSERT(n = LEN("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") + 6 * (H.MaxFields - 2));
+  ASSERT(H.EndResponse(w) = IO.Ok);
+  ASSERT(H.StartFixed(w, 200, 0, FALSE) = IO.Ok);
+  ASSERT(H.AddHeader(w, name, 1, value, 0, H.MaxLine - 2) = H.TooLarge);
+  ASSERT(H.AddHeader(w, name, 1, value, 0, H.MaxLine - 3) = IO.Ok);
+  room := H.MaxHead - LEN("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n") - (H.MaxLine + 2) - 5;
+  before := H.Pending(w);
+  ASSERT(H.AddHeader(w, name, 1, value, 0, room + 1) = H.TooLarge); ASSERT(H.Pending(w) = before);
+  ASSERT(H.AddHeader(w, name, 1, value, 0, room) = IO.Ok);
+  ASSERT(H.EndHeaders(w) = IO.Ok); ASSERT(H.Pending(w) = H.MaxHead);
+  ASSERT(H.Pull(w, data, 0, H.MaxHead, n) = IO.Ok); ASSERT(n = H.MaxHead);
+  ASSERT((data[H.MaxHead - 4] = 13) & (data[H.MaxHead - 3] = 10));
+  ASSERT((data[H.MaxHead - 2] = 13) & (data[H.MaxHead - 1] = 10));
+  ASSERT(H.EndResponse(w) = IO.Ok); Finished(w)
+END Limits;
+
+PROCEDURE main*(): INTEGER;
+BEGIN
+  ASSERT((H.NeedMore # IO.Ok) & (H.Headers # IO.End) & (H.Body # IO.Truncated));
+  ASSERT((H.Done # IO.WouldBlock) & (H.End # IO.NoSpace));
+  ASSERT((H.InvalidRange # IO.Closed) & (H.Malformed # IO.Failed));
+  ASSERT((H.TooLarge # IO.InvalidRange) & (H.Unsupported # IO.NoProgress));
+  ASSERT((H.Truncated # IO.ProviderError) & (H.BadState # IO.Busy));
+  Replay; Modes; Headers; Limits; RETURN 0 END main;
+END Main.

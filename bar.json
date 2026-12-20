@@ -1,0 +1,37 @@
+{
+  "format": "oberon.bar/1",
+  "promises": [
+    { "id": "REQUEST", "statement": "Reads a request from any chunks, and keeps its line, headers and exact length after the input is reused.",
+      "clients": ["request", "ring", "loopback"], "faults": ["request-length", "names"] },
+    { "id": "REFUSE", "statement": "Refuses ambiguous or malformed framing, and stays refused.",
+      "clients": ["request"], "faults": ["double-length"] },
+    { "id": "RESPONSE", "statement": "Writes exactly the length or chunks it announced.",
+      "clients": ["responses", "large", "loopback"], "faults": ["response-length"] },
+    { "id": "INJECT", "statement": "No header name or value can add a line to the response.",
+      "clients": ["responses"], "faults": ["injection"] },
+    { "id": "PRESSURE", "statement": "A full output waits, loses nothing and repeats nothing.",
+      "clients": ["large", "loopback"], "faults": ["backpressure"] }
+  ],
+  "clients": [
+    { "id": "request", "package": "tests/http", "profiles": ["debug", "optimized"] },
+    { "id": "responses", "package": "tests/http", "main": "tests/http/Responses.ob", "profiles": ["debug", "optimized"] },
+    { "id": "ring", "package": "tests/http", "main": "tests/http/Ring.ob", "profiles": ["heap-free"] },
+    { "id": "large", "package": "tests/http", "main": "tests/http/Large.ob", "profiles": ["heap-free"] },
+    { "id": "loopback", "package": "tests/http", "main": "tests/http/Loopback.ob", "profiles": ["debug"] }
+  ],
+  "faults": [
+    { "id": "request-length", "file": "src/HTTP/Fields.ob", "client": "request",
+      "old": "n := p.length ELSE n := -1", "new": "n := p.length + 1 ELSE n := -1", "caught": {"at": "ASSERT(H.ContentLength(p) = 5)"} },
+    { "id": "names", "file": "src/HTTP/Fields.ob", "client": "request",
+      "old": "(Lower(p.head[part.start + j]) = Lower(name[j]))", "new": "(p.head[part.start + j] = name[j])", "caught": {"at": "T.Header(p, \"x-TAG\", 0, value)"} },
+    { "id": "double-length", "file": "src/HTTP/Head.ob", "client": "request",
+      "old": "IF p.hasLength OR p.chunked OR (i = stop) THEN", "new": "IF p.chunked OR (i = stop) THEN", "caught": {"at": "(code = H.Malformed) OR (code = H.Unsupported)"} },
+    { "id": "response-length", "file": "src/HTTP/ResponseBody.ob", "client": "responses",
+      "old": "count > w.remaining", "new": "count >= w.remaining", "caught": {"at": "ASSERT(H.Write(w, data, 1, LEN(bytes), n) = IO.Ok)"} },
+    { "id": "injection", "file": "src/HTTP/ResponseHead.ob", "client": "responses",
+      "old": "((ch >= 32) & (ch # 127))", "new": "(ch # 127)", "caught": {"at": "ASSERT(code = H.Malformed)"} },
+    { "id": "backpressure", "file": "src/HTTP/Writer.ob", "client": "large",
+      "old": "code := B.Writable(output, part);", "new": "code := B.Writable(output, part); IF code = IO.WouldBlock THEN code := IO.End END;", "caught": {"at": "ASSERT(H.Drain(w, queue, buf, n) = IO.WouldBlock)"} }
+  ],
+  "example": { "package": "examples", "main": "examples/Main.ob", "profile": "heap-free" }
+}

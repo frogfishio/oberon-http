@@ -1,0 +1,125 @@
+MODULE HTTP;
+IMPORT Bytes;
+
+CONST
+  NeedMore* = 32; Headers* = 33; Body* = 34; Done* = 35; End* = 36;
+  InvalidRange* = 37; Malformed* = 38; TooLarge* = 39; Unsupported* = 40; Truncated* = 41;
+  MaxHead* = 8192; MaxFields* = 64; MaxLine* = 4096; MaxChunkLine* = 1024;
+
+  HeadState = 0; FixedState = 1; SizeState = 2; DataState = 3; CRState = 4;
+  LFState = 5; TrailerState = 6; CompleteState = 7; ErrorState = 8;
+  HostName = 1; LengthName = 2; TransferName = 3; ConnectionName = 4;
+  CloseName = 5; ChunkedName = 6; OptionsName = 7; VersionName = 8;
+  TrailerName = 9; UpgradeName = 10; ExpectName = 11; TEName = 12; ConnectName = 13;
+
+TYPE
+  Field = RECORD name, value: Bytes.Range END;
+  Parser* = RECORD
+    head: ARRAY MaxHead OF BYTE;
+    fields: ARRAY MaxFields OF Field;
+    method, target: Bytes.Range;
+    used, first, fieldCount, state, error, limit, length, remaining, total: INTEGER;
+    sawCR, host, hasLength, chunked, close, ready: BOOLEAN;
+    line: ARRAY MaxChunkLine OF BYTE;
+    lineUsed, trailerBytes, trailerCount: INTEGER
+  END;
+
+(* Rewind the live intervals. No clearing pass over the backing arrays. *)
+PROCEDURE Reset*(VAR p: Parser; maxBody: INTEGER): BOOLEAN;
+BEGIN
+  IF maxBody >= 0 THEN
+    p.used := 0; p.first := 0; p.fieldCount := 0;
+    p.state := HeadState; p.error := 0; p.limit := maxBody;
+    p.length := 0; p.remaining := 0; p.total := 0;
+    p.sawCR := FALSE; p.host := FALSE; p.hasLength := FALSE;
+    p.chunked := FALSE; p.close := FALSE; p.ready := FALSE;
+    p.lineUsed := 0; p.trailerBytes := 0; p.trailerCount := 0
+  END;
+  RETURN maxBody >= 0
+END Reset;
+
+PROCEDURE Reject(VAR p: Parser; code: INTEGER);
+BEGIN p.ready := FALSE; p.error := code; p.state := ErrorState END Reject;
+
+PROCEDURE HeadByte(VAR p: Parser; ch: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := NeedMore;
+  IF p.used = MaxHead THEN code := TooLarge
+  ELSE
+    p.head[p.used] := ch; INC(p.used);
+    IF p.sawCR THEN
+      p.sawCR := FALSE;
+      IF ch # 10 THEN code := Malformed
+      ELSE
+        code := HeadLine(p, p.first, p.used - p.first - 2);
+        p.first := p.used;
+        IF code = Headers THEN
+          IF p.hasLength & (p.length > p.limit) THEN code := TooLarge
+          ELSE
+            p.ready := TRUE;
+            IF p.chunked THEN p.state := SizeState
+            ELSIF p.hasLength & (p.length > 0) THEN
+              p.remaining := p.length; p.state := FixedState
+            ELSE p.state := CompleteState
+            END
+          END
+        END
+      END
+    ELSIF ch = 13 THEN p.sawCR := TRUE
+    ELSIF (ch = 10) OR (ch = 0) THEN code := Malformed
+    ELSIF p.used - p.first > MaxLine THEN code := TooLarge
+    END
+  END;
+  RETURN code
+END HeadByte;
+
+(* One event per call. Body is borrowed from src until the caller reuses
+   that span. Never inspect bytes beyond the current message boundary. *)
+PROCEDURE Feed*(VAR p: Parser; src: ARRAY OF BYTE; start, count: INTEGER;
+                VAR consumed: INTEGER; VAR body: Bytes.Range): INTEGER;
+VAR code, pos, stop, n: INTEGER;
+BEGIN
+  consumed := 0;
+  IF p.state = ErrorState THEN code := p.error
+  ELSIF ~Bytes.ValidRange(LEN(src), start, count) THEN code := InvalidRange
+  ELSE
+    pos := start; stop := start + count; code := NeedMore;
+    IF p.state = CompleteState THEN code := Done
+    ELSIF p.state = HeadState THEN
+      WHILE (pos < stop) & (code = NeedMore) DO
+        code := HeadByte(p, src[pos]); INC(pos)
+      END
+    ELSIF p.state = FixedState THEN
+      IF count > 0 THEN
+        n := count;
+        IF n > p.remaining THEN n := p.remaining END;
+        body.start := pos; body.count := n;
+        INC(pos, n); DEC(p.remaining, n); INC(p.total, n);
+        IF p.remaining = 0 THEN p.state := CompleteState END;
+        code := Body
+      END
+    ELSE code := Chunks(p, src, pos, stop, body)
+    END;
+    consumed := pos - start;
+    IF (code = Malformed) OR (code = TooLarge) OR (code = Unsupported) THEN Reject(p, code) END
+  END;
+  RETURN code
+END Feed;
+
+(* A caller can finish dispatch even if the input ring is now empty. *)
+PROCEDURE Complete*(p: Parser): BOOLEAN;
+BEGIN RETURN p.state = CompleteState END Complete;
+
+PROCEDURE Finish*(VAR p: Parser): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF p.state = ErrorState THEN code := p.error
+  ELSIF p.state = CompleteState THEN code := Done
+  ELSIF p.used = 0 THEN code := End
+  ELSE code := Truncated; Reject(p, code)
+  END;
+  RETURN code
+END Finish;
+
+END HTTP.
