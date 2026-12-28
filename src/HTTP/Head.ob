@@ -1,0 +1,139 @@
+MODULE HTTP;
+IMPORT Syntax := HTTP.Internal.Syntax;
+
+(* The absolute form, which every server has to accept (RFC 9112, section 3.2.2): http or https, a host, and then a path,
+   a query or nothing. *)
+PROCEDURE Absolute(VAR p: Parser; first, stop: INTEGER): BOOLEAN;
+VAR i, start: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := first;
+  ok := (stop - first > 7) & (Syntax.Lower(p.head[i]) = 104) & (Syntax.Lower(p.head[i + 1]) = 116)   (* LIMITS.md#fixed-by-the-standards *)
+        & (Syntax.Lower(p.head[i + 2]) = 116) & (Syntax.Lower(p.head[i + 3]) = 112);
+  IF ok THEN
+    INC(i, 4); IF Syntax.Lower(p.head[i]) = 115 THEN INC(i) END;
+    ok := (i + 3 < stop) & (p.head[i] = 58) & (p.head[i + 1] = 47) & (p.head[i + 2] = 47); INC(i, 3)
+  END;
+  IF ok THEN
+    start := i;
+    WHILE (i < stop) & (p.head[i] # 47) & (p.head[i] # 63) DO INC(i) END;
+    ok := Syntax.HostAuthority(p.head, start, i) & Syntax.Visible(p.head, i, stop, TRUE);
+    IF ok THEN p.authority.start := start; p.authority.count := i - start END
+  END;
+  RETURN ok
+END Absolute;
+
+(* HTTP/1.0 is taken too: health checks speak it, and proxies in their first setting. *)
+PROCEDURE RequestLine(VAR p: Parser; stop: INTEGER): INTEGER;
+VAR i, target, status: INTEGER; valid: BOOLEAN;
+BEGIN
+  i := 0; status := Malformed;
+  WHILE (i < stop) & Syntax.IsNameByte(p.head[i]) DO INC(i) END;
+  IF (i > 0) & (i < stop) & (p.head[i] = 32) THEN
+    p.method.start := 0; p.method.count := i;
+    INC(i); target := i;
+    WHILE (i < stop) & (p.head[i] # 32) DO INC(i) END;
+    valid := Syntax.Origin(p.head, target, i, TRUE) OR Absolute(p, target, i)
+             OR ((i = target + 1) & (p.head[target] = 42)
+                 & Named(p.head, 0, p.method.count, OptionsName));
+    IF Named(p.head, 0, p.method.count, ConnectName) THEN status := Unsupported
+    ELSIF valid & (i < stop) THEN
+      p.target.start := target; p.target.count := i - target; INC(i);
+      p.isOld := (stop - i = 8) & (p.head[i + 7] = 48); IF p.isOld THEN p.head[i + 7] := 49 END;
+      IF Named(p.head, i, stop - i, VersionName) THEN status := NeedMore
+      ELSIF (stop - i = 8) & (p.head[i] = 72) & (p.head[i + 1] = 84)
+            & (p.head[i + 2] = 84) & (p.head[i + 3] = 80) & (p.head[i + 4] = 47)
+            & Syntax.IsDigit(p.head[i + 5]) & (p.head[i + 6] = 46) & Syntax.IsDigit(p.head[i + 7]) THEN
+        status := Unsupported; p.refusal := 505
+      END
+    END
+  END;
+  RETURN status
+END RequestLine;
+
+PROCEDURE HeadLength(VAR f: Frame; head: ARRAY OF BYTE; i, stop: INTEGER): INTEGER;
+VAR n, d, status: INTEGER;
+BEGIN
+  status := NeedMore; n := 0;
+  IF f.hasLength OR f.chunked OR (i = stop) THEN status := Malformed END;
+  WHILE (status = NeedMore) & (i < stop) DO
+    d := head[i] - 48;
+    IF (d < 0) OR (d > 9) THEN status := Malformed
+    ELSIF n > (9223372036854775807 - d) DIV 10 THEN status := TooLarge; f.refusal := 413   (* LIMITS.md#fixed-by-the-standards *)
+    ELSE n := n * 10 + d
+    END;
+    INC(i)
+  END;
+  IF status = NeedMore THEN f.hasLength := TRUE; f.length := n END;
+  RETURN status
+END HeadLength;
+
+PROCEDURE ConnectionList(VAR f: Frame; head: ARRAY OF BYTE; i, stop: INTEGER): BOOLEAN;
+VAR start, count: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := i < stop;
+  WHILE ok & (i < stop) DO
+    WHILE (i < stop) & Syntax.White(head[i]) DO INC(i) END;
+    start := i;
+    WHILE (i < stop) & Syntax.IsNameByte(head[i]) DO INC(i) END;
+    count := i - start;
+    ok := (count > 0) & ~Named(head, start, count, HostName)
+          & ~Named(head, start, count, LengthName)
+          & ~Named(head, start, count, TransferName)
+          & ~Named(head, start, count, TrailerName)
+          & ~Named(head, start, count, ConnectionName);
+    IF Named(head, start, count, CloseName) THEN f.close := TRUE
+    ELSIF Named(head, start, count, KeepAliveName) THEN f.keep := TRUE END;
+    WHILE (i < stop) & Syntax.White(head[i]) DO INC(i) END;
+    IF i < stop THEN ok := ok & (head[i] = 44) & (i + 1 < stop); INC(i) END
+  END;
+  RETURN ok
+END ConnectionList;
+
+(* One field line without its CRLF. The framing fields act on f, for a request and an answer alike. *)
+PROCEDURE HeadField(VAR f: Frame; head: ARRAY OF BYTE; start, stop: INTEGER): INTEGER;
+VAR i, count, first, status: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := start; status := Malformed;
+  WHILE (i < stop) & Syntax.IsNameByte(head[i]) DO INC(i) END;
+  count := i - start;
+  IF (count > 0) & (i < stop) & (head[i] = 58) THEN
+    INC(i);
+    WHILE (i < stop) & Syntax.White(head[i]) DO INC(i) END;
+    first := i;
+    WHILE (stop > first) & Syntax.White(head[stop - 1]) DO DEC(stop) END;
+    ok := TRUE;
+    WHILE ok & (i < stop) DO
+      ok := ((head[i] >= 32) & (head[i] # 127)) OR (head[i] = 9); INC(i)
+    END;
+    IF ok THEN
+      status := NeedMore;
+      IF Named(head, start, count, LengthName) THEN
+        status := HeadLength(f, head, first, stop)
+      ELSIF Named(head, start, count, TransferName) THEN
+        IF f.chunked OR f.hasLength OR f.isOld OR (first = stop) THEN status := Malformed
+        ELSIF Named(head, first, stop - first, ChunkedName) THEN f.chunked := TRUE
+        ELSE status := Unsupported END
+      ELSIF Named(head, start, count, ConnectionName) THEN
+        IF ~ConnectionList(f, head, first, stop) THEN status := Malformed END
+      ELSIF ~f.isAnswer & Named(head, start, count, HostName) THEN
+        IF f.host OR ~Syntax.HostAuthority(head, first, stop) THEN status := Malformed
+        ELSE f.host := TRUE END
+      END
+    END
+  END;
+  RETURN status
+END HeadField;
+
+PROCEDURE HeadLine(VAR p: Parser; start, count: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF start = 0 THEN status := RequestLine(p, count)
+  ELSIF count = 0 THEN
+    IF p.host OR p.isOld THEN status := Headers ELSE status := Malformed END
+  ELSE
+    status := HeadField(p, p.head, start, start + count); IF status = NeedMore THEN Mark(p, start) END
+  END;
+  RETURN status
+END HeadLine;
+
+END HTTP.

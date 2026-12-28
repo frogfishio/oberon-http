@@ -1,0 +1,69 @@
+MODULE Redirects;
+IMPORT C := HTTP.Client, M := HTTP.Message, Kit, Peer, Text;
+
+VAR answer: C.Answer; c: C.Client;
+
+PROCEDURE To(code, location: STRING): STRING;
+RETURN Kit.Page(code + " Elsewhere", "Location: " + location + "\r\n", "moved")
+END To;
+
+PROCEDURE Follow;
+VAR i: INTEGER; codes, url: STRING; code: STRING; more: STRING; request: C.Request; options: C.Options;
+BEGIN
+  Kit.Open(c); codes := "301 302 303 307 308";
+  Peer.Accept; FOR i := 0 TO 4 DO ASSERT(Text.Substr(codes, 4 * i, 3, code)); Kit.Answer(To(code, "/b")); Kit.Answer(Kit.Page("200 OK", "", "here")) END; Peer.Go;
+  FOR i := 0 TO 4 DO ASSERT(C.Get(c, Kit.base + "/a", answer) = C.Ok); ASSERT(Kit.Is(answer, 200, "here")); ASSERT((answer.redirects = 1) & (answer.url = Kit.base + "/b")) END;
+  FOR i := 0 TO 4 DO ASSERT(Kit.Heard("GET /a")); ASSERT(Kit.Heard("GET /b")) END; C.Close(c);
+  (* As servers write it. *)
+  Kit.Open(c); Peer.Accept; Peer.HearHead; Peer.SayBytes(Text.Encode("HTTP/1.1 302 x\r\nContent-Length: 0\r\nLocation: /a b[1]?caf\u{E9}|") + (Kit.Latin() + Text.Encode("\r\n\r\n"))); Kit.Answer(Kit.Page("200 OK", "", "x")); Peer.Go; ASSERT(C.Get(c, Kit.base, answer) = C.Ok); ASSERT(Kit.Heard("GET /")); ASSERT(Kit.Heard("GET /a%20b%5B1%5D?caf%C3%A9%7C%E9")); C.Close(c);
+  (* The redirect is the answer. *)
+  Kit.Open(c); Peer.Accept; Peer.HearHead; Peer.Say(To("303", "/b")); Kit.Answer(Kit.Page("302 No place", "", "?")); Kit.Answer(Kit.Page("304 Not Modified", "Location: /b\r\n", "")); Kit.Answer(To("300", "/b")); Peer.HearHead; Peer.Hear(1); Peer.Say(To("302", "/b")); Peer.Go;
+  ASSERT(C.Post(c, Kit.base, "text/plain", BYTES(""::bytes), answer) = C.Ok); ASSERT(Kit.Is(answer, 303, "moved")); ASSERT(C.Get(c, Kit.base, answer) = C.Ok); ASSERT(Kit.Is(answer, 302, "?")); ASSERT(C.Get(c, Kit.base, answer) = C.Ok); ASSERT(answer.code = 304); ASSERT(C.Get(c, Kit.base, answer) = C.Ok); ASSERT(answer.code = 300);
+  request.method := "GET"; request.url := Kit.base; request.body := BYTES("x"::bytes); ASSERT(C.Send(c, request, answer) = C.Ok); ASSERT(Kit.Is(answer, 302, "moved")); C.Close(c);
+  options := Kit.options; options.maxRedirects := 0; ASSERT(C.Open(c, options) = C.Ok); Peer.Accept; Kit.Answer(To("302", "/b")); Peer.Go; ASSERT(C.Get(c, Kit.base, answer) = C.Ok); ASSERT(Kit.Is(answer, 302, "moved")); C.Close(c);
+  (* In a circle. *)
+  Kit.Open(c); Peer.Accept; FOR i := 0 TO 5 DO Kit.Answer(To("302", "/b")) END; Peer.Go; ASSERT(C.Get(c, Kit.base, answer) = C.TooManyRedirects); ASSERT((answer.redirects = 5) & Kit.Is(answer, 302, "moved")); ASSERT(M.Find(answer.headers, "Location", url)); ASSERT(url = "/b"); C.Close(c);
+  (* To no place. The answer stays, and so says where it led. *)
+  Kit.Open(c); more := "/a\tb"; Peer.Accept; Kit.Answer(To("302", more)); Kit.Answer(To("302", "/a\\b")); Kit.Answer(To("302", "ftp://near.example/")); Kit.Answer(To("302", "http://u:p@near.example/")); Peer.Go;
+  ASSERT(C.Get(c, Kit.base, answer) = C.Corrupt); ASSERT(Kit.Is(answer, 302, "moved")); ASSERT(C.Get(c, Kit.base, answer) = C.Corrupt); ASSERT(C.Get(c, Kit.base, answer) = C.Unsupported); ASSERT(Kit.Is(answer, 302, "moved")); ASSERT(answer.url = Kit.base); ASSERT(C.Get(c, Kit.base, answer) = C.Corrupt); ASSERT(Peer.Untouched()); C.Close(c);
+  (* The second server has no answer: then there is none. *)
+  Kit.Open(c); Peer.Accept; Kit.Answer(To("302", Kit.other)); Peer.AcceptOther; Peer.HearHead; Peer.Hang; Peer.Go; ASSERT(C.Get(c, Kit.base, answer) = C.Lost); ASSERT(Kit.Nothing(answer)); ASSERT(answer.redirects = 1); C.Close(c)
+END Follow;
+
+PROCEDURE Prepare(VAR request: C.Request);
+BEGIN
+  request.method := "GET"; request.url := Kit.base; ASSERT(M.Add(request.headers, "Authorization", "a") = M.Ok); ASSERT(M.Add(request.headers, "Cookie", "b") = M.Ok); ASSERT(M.AddSecret(request.headers, "X-Key", "c") = M.Ok); ASSERT(M.Add(request.headers, "X-Plain", "d") = M.Ok)
+END Prepare;
+
+(* What a request with secrets has of them after a redirect, when the server that got it last has answered. *)
+PROCEDURE Shown(): STRING;
+VAR heard, line, rest, shown: STRING;
+BEGIN
+  heard := Peer.Heard(); WHILE Text.Cut(heard, "\r\n", line, rest) DO IF Text.StartsWith(line, "Auth") OR Text.StartsWith(line, "Cookie") OR Text.StartsWith(line, "X-") THEN shown := shown + line + " " END; heard := rest END
+RETURN shown
+END Shown;
+
+PROCEDURE Secrets;
+CONST All = "Authorization: a Cookie: b X-Key: c X-Plain: d ";
+VAR request: C.Request;
+
+  PROCEDURE Send;
+  BEGIN Kit.Answer(Kit.Page("200 OK", "", "x")); Peer.Go; Kit.Open(c); ASSERT(C.Send(c, request, answer) = C.Ok); C.Close(c)
+  END Send;
+
+BEGIN
+  Prepare(request);
+  Peer.Accept; Kit.Answer(To("302", "/b")); Send; ASSERT(Shown() = All); ASSERT(Shown() = All);
+  (* Another name, another port. For another scheme see Secure. *)
+  Peer.Accept; Kit.Answer(To("302", "http://localhost:" + Text.FromInt(Peer.port) + "/")); Peer.Accept; Send; ASSERT(Shown() = "X-Plain: d ");
+  Peer.Accept; Kit.Answer(To("302", Kit.other)); Peer.AcceptOther; Send; ASSERT(Shown() = "X-Plain: d ");
+  (* Not either when the other one sends it back. *)
+  Peer.Accept; Kit.Answer(To("302", Kit.other)); Peer.AcceptOther; Kit.Answer(To("302", Kit.base)); Peer.Accept; Send; ASSERT(Shown() = "X-Plain: d ");
+  (* The next call has them all. *)
+  Peer.Accept; Send; ASSERT(Shown() = All)
+END Secrets;
+
+PROCEDURE Run*;
+BEGIN Follow; Secrets
+END Run;
+END Redirects.

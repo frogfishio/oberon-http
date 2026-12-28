@@ -1,0 +1,29 @@
+MODULE Handles;
+(* A server in a process that may have few file handles, see handles.sh. When none is left the program hears of it, once, and
+   who comes later is served. *)
+IMPORT V := HTTP.Server, Kit, TCP := Net.TCP, IP := Net.IP, IO, Text;
+
+CONST Most = 1000; Empty = Kit.Fine + "Content-Length: 0\r\n\r\n";
+
+VAR held: ARRAY Most OF TCP.Listener; address: IP.Address; place: IP.Endpoint; count, i: INTEGER; o: V.Options; s: V.Server; r: V.Request; refusal: V.Refusal;
+
+PROCEDURE Get(path: STRING): STRING;
+RETURN "GET " + path + " HTTP/1.1\r\nHost: localhost:" + Kit.PortText() + "\r\n\r\n"
+END Get;
+
+PROCEDURE Run*;
+BEGIN
+  V.Defaults(o); Kit.Open(o); s := Kit.s; Kit.Dial(0); Kit.Say(0, Get("/first")); ASSERT(Kit.Await() = "GET /first "); r := Kit.request; Kit.Dial(1); Kit.Say(1, Get("/second"));
+  ASSERT(IP.Parse("127.0.0.1", address) & IP.MakeEndpoint(address, 0, place)); WHILE TCP.Listen(held[count], place, 1) = IO.Ok DO INC(count) END;
+  (* The first one waits for its answer and keeps its place, so nobody makes room. *)
+  Kit.Rest(500);
+  ASSERT(V.NextRefusal(s, refusal));
+  ASSERT(refusal.code = 0); ASSERT(Text.StartsWith(refusal.why, "the system let nobody else in beside 1 connections"));
+  ASSERT(~V.NextRefusal(s, refusal));  (* told once *)
+  ASSERT(Kit.IsQuiet(0));
+  FOR i := 0 TO count - 1 DO ASSERT(TCP.CloseListener(held[i]) = IO.Ok) END;
+  (* Linux keeps whoever waits. macOS ends that connection, and the client has to come again. *)
+  IF ~Kit.IsQuiet(1) THEN Kit.Hang(1); Kit.Dial(1); Kit.Say(1, Get("/second")) END;
+  ASSERT(Kit.Await() = "GET /second "); Kit.Reply(""); ASSERT(Kit.Hears(1, Empty)); Kit.ReplyTo(r, ""); ASSERT(Kit.Hears(0, Empty)); ASSERT(~V.NextRefusal(s, refusal)); Kit.Close
+END Run;
+END Handles.

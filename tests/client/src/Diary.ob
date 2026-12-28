@@ -1,0 +1,25 @@
+(* What the scripted server did, and when, in ms after it had read the script. The test asks for it when a call did not end as it should, to
+   see whether the server was late or the client. *)
+MODULE Diary;
+IMPORT Text, Time;
+
+CONST Most = 2000;
+
+VAR pages: STRING; clock: Time.Clock; start: Time.Instant;
+
+PROCEDURE Begin*;
+BEGIN pages := ""; Time.Now(clock, start)
+END Begin;
+
+PROCEDURE Note*(what: STRING);
+VAR gone: Time.Duration;
+BEGIN
+  IF LEN(pages) < Most THEN ASSERT(Time.Since(clock, start, gone)); pages := pages + " " + what + ":" + Text.FromInt(Time.InMilliseconds(gone)) END
+END Note;
+
+PROCEDURE Read*(): STRING;
+RETURN pages
+END Read;
+
+BEGIN Time.Now(clock, start)
+END Diary.

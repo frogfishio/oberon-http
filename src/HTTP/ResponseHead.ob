@@ -1,0 +1,210 @@
+MODULE HTTP;
+IMPORT Syntax := HTTP.Internal.Syntax, Bytes, IO;
+
+(* Wire lengths include CRLF. LengthBytes excludes the decimal digits. *)
+CONST LengthBytes = 18; ChunkedBytes = 28; CloseBytes = 19; KeepBytes = 24;   (* LIMITS.md#fixed-by-the-standards *)
+
+(* Up to eight ASCII bytes, most significant first. The wire constants
+   below never contain NUL and need no managed string storage. *)
+PROCEDURE Packed(VAR w: Writer; text: INTEGER);
+VAR shift: INTEGER;
+BEGIN
+  shift := 56;
+  WHILE (shift > 0) & (ASR(text, shift) = 0) DO DEC(shift, 8) END;
+  WHILE shift >= 0 DO
+    PutByte(w, ASR(text, shift) MOD 256); DEC(shift, 8)
+  END
+END Packed;
+
+PROCEDURE HeadCRLF(VAR w: Writer);
+BEGIN PutByte(w, 13); PutByte(w, 10) END HeadCRLF;
+
+(* Unlisted codes have an empty reason phrase. The status line still
+   includes its final space. *)
+PROCEDURE ReasonPhrase(VAR w: Writer; status: INTEGER);
+BEGIN
+  IF status = 200 THEN (* OK *)
+    Packed(w, 4F4BH)
+  ELSIF status = 201 THEN (* Created *)
+    Packed(w, 43726561746564H)
+  ELSIF status = 202 THEN (* Accepted *)
+    Packed(w, 4163636570746564H)
+  ELSIF status = 204 THEN (* No Content *)
+    Packed(w, 4E6F20436F6E7465H); Packed(w, 6E74H)
+  ELSIF status = 206 THEN (* Partial Content *)
+    Packed(w, 5061727469616C20H); Packed(w, 436F6E74656E74H)
+  ELSIF status = 301 THEN (* Moved Permanently *)
+    Packed(w, 4D6F766564205065H); Packed(w, 726D616E656E746CH);
+    Packed(w, 79H)
+  ELSIF status = 302 THEN (* Found *)
+    Packed(w, 466F756E64H)
+  ELSIF status = 303 THEN (* See Other *)
+    Packed(w, 536565204F746865H); Packed(w, 72H)
+  ELSIF status = 304 THEN (* Not Modified *)
+    Packed(w, 4E6F74204D6F6469H); Packed(w, 66696564H)
+  ELSIF status = 307 THEN (* Temporary Redirect *)
+    Packed(w, 54656D706F726172H); Packed(w, 7920526564697265H);
+    Packed(w, 6374H)
+  ELSIF status = 308 THEN (* Permanent Redirect *)
+    Packed(w, 5065726D616E656EH); Packed(w, 7420526564697265H);
+    Packed(w, 6374H)
+  ELSIF status = 400 THEN (* Bad Request *)
+    Packed(w, 4261642052657175H); Packed(w, 657374H)
+  ELSIF status = 401 THEN (* Unauthorized *)
+    Packed(w, 556E617574686F72H); Packed(w, 697A6564H)
+  ELSIF status = 403 THEN (* Forbidden *)
+    Packed(w, 466F726269646465H); Packed(w, 6EH)
+  ELSIF status = 404 THEN (* Not Found *)
+    Packed(w, 4E6F7420466F756EH); Packed(w, 64H)
+  ELSIF status = 405 THEN (* Method Not Allowed *)
+    Packed(w, 4D6574686F64204EH); Packed(w, 6F7420416C6C6F77H);
+    Packed(w, 6564H)
+  ELSIF status = 408 THEN (* Request Timeout *)
+    Packed(w, 5265717565737420H); Packed(w, 54696D656F7574H)
+  ELSIF status = 409 THEN (* Conflict *)
+    Packed(w, 436F6E666C696374H)
+  ELSIF status = 410 THEN (* Gone *)
+    Packed(w, 476F6E65H)
+  ELSIF status = 411 THEN (* Length Required *)
+    Packed(w, 4C656E6774682052H); Packed(w, 65717569726564H)
+  ELSIF status = 413 THEN (* Content Too Large *)
+    Packed(w, 436F6E74656E7420H); Packed(w, 546F6F204C617267H);
+    Packed(w, 65H)
+  ELSIF status = 414 THEN (* URI Too Long *)
+    Packed(w, 55524920546F6F20H); Packed(w, 4C6F6E67H)
+  ELSIF status = 415 THEN (* Unsupported Media Type *)
+    Packed(w, 556E737570706F72H); Packed(w, 746564204D656469H);
+    Packed(w, 612054797065H)
+  ELSIF status = 417 THEN (* Expectation Failed *)
+    Packed(w, 4578706563746174H); Packed(w, 696F6E204661696CH);
+    Packed(w, 6564H)
+  ELSIF status = 421 THEN (* Misdirected Request *)
+    Packed(w, 4D69736469726563H); Packed(w, 7465642052657175H);
+    Packed(w, 657374H)
+  ELSIF status = 422 THEN (* Unprocessable Content *)
+    Packed(w, 556E70726F636573H); Packed(w, 7361626C6520436FH);
+    Packed(w, 6E74656E74H)
+  ELSIF status = 429 THEN (* Too Many Requests *)
+    Packed(w, 546F6F204D616E79H); Packed(w, 2052657175657374H);
+    Packed(w, 73H)
+  ELSIF status = 431 THEN (* Request Header Fields Too Large *)
+    Packed(w, 5265717565737420H); Packed(w, 4865616465722046H);
+    Packed(w, 69656C647320546FH); Packed(w, 6F204C61726765H)
+  ELSIF status = 500 THEN (* Internal Server Error *)
+    Packed(w, 496E7465726E616CH); Packed(w, 2053657276657220H);
+    Packed(w, 4572726F72H)
+  ELSIF status = 501 THEN (* Not Implemented *)
+    Packed(w, 4E6F7420496D706CH); Packed(w, 656D656E746564H)
+  ELSIF status = 502 THEN (* Bad Gateway *)
+    Packed(w, 4261642047617465H); Packed(w, 776179H)
+  ELSIF status = 503 THEN (* Service Unavailable *)
+    Packed(w, 5365727669636520H); Packed(w, 556E617661696C61H);
+    Packed(w, 626C65H)
+  ELSIF status = 504 THEN (* Gateway Timeout *)
+    Packed(w, 4761746577617920H); Packed(w, 54696D656F7574H)
+  ELSIF status = 505 THEN (* HTTP Version Not Supported *)
+    Packed(w, 4854545020566572H); Packed(w, 73696F6E204E6F74H);
+    Packed(w, 20537570706F7274H); Packed(w, 6564H)
+  END
+END ReasonPhrase;
+
+(* Start has checked the mode, status, length and previous response.
+   Reserving mandatory fields here makes EndHeaders infallible while
+   Building, even after a rejected attempt to append a custom field. *)
+PROCEDURE BeginHead(VAR w: Writer; mode, status, length: INTEGER; close: BOOLEAN): INTEGER;
+BEGIN
+  w.state := Building; w.mode := mode; w.remaining := length; w.close := close;
+  w.offset := 0; w.used := 0; w.reserved := 2;   (* LIMITS.md#fixed-by-the-standards *)
+  IF (mode = FixedMode) OR (mode = HeadMode) THEN
+    INC(w.reserved, LengthBytes + Digits(length, 10))
+  ELSIF mode = ChunkMode THEN
+    INC(w.reserved, ChunkedBytes)
+  END;
+  IF close THEN INC(w.reserved, CloseBytes) END;
+
+  Packed(w, 485454502F312E31H); (* HTTP/1.1 *)
+  PutByte(w, 32); PutNumber(w, status, 10); PutByte(w, 32);
+  ReasonPhrase(w, status); HeadCRLF(w);
+  RETURN IO.Ok
+END BeginHead;
+
+PROCEDURE ReservedHeader(name: ARRAY OF BYTE; size: INTEGER): BOOLEAN;
+BEGIN
+  RETURN Named(name, 0, size, LengthName) OR Named(name, 0, size, TransferName)
+      OR Named(name, 0, size, ConnectionName) OR Named(name, 0, size, TrailerName)
+      OR Named(name, 0, size, UpgradeName) OR Named(name, 0, size, TEName)
+      OR Named(name, 0, size, KeepAliveName) OR Named(name, 0, size, ProxyConnectionName)
+END ReservedHeader;
+
+(** Tell a client of HTTP/1.0 that the connection stays, which it does not expect otherwise. Call it between a start with
+    close FALSE and EndHeaders. IO.Ok, BadState, or TooLarge if there is no room. *)
+PROCEDURE AddKeepAlive*(VAR w: Writer): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF (w.state # Building) OR w.close THEN code := BadState
+  ELSIF (KeepBytes > MaxOut - w.used - w.reserved) THEN code := TooLarge
+  ELSE
+    (* Connection: keep-alive *)
+    Packed(w, 436F6E6E65637469H); Packed(w, 6F6E3A206B656570H); Packed(w, 2D616C697665H); HeadCRLF(w); code := IO.Ok
+  END;
+  RETURN code
+END AddKeepAlive;
+
+(** Add a field to the head that was started. The name is in name[0] to name[nameCount - 1] and the value in count bytes from
+    value[start] on. IO.Ok, or nothing was added: Malformed if one of them cannot be sent or if the field is one that the
+    writer sets itself, such as Content-Length and Connection, TooLarge if there is no room, InvalidRange or BadState.
+    HTTP.Text.AddHeader takes texts. *)
+PROCEDURE AddHeader*(VAR w: Writer; name: ARRAY OF BYTE; nameCount: INTEGER;
+                     value: ARRAY OF BYTE; start, count: INTEGER): INTEGER;
+VAR i, ch, code: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF w.state # Building THEN code := BadState
+  ELSIF (nameCount < 0) OR (nameCount > LEN(name))
+        OR ~Bytes.ValidRange(LEN(value), start, count) THEN code := InvalidRange
+  ELSIF nameCount = 0 THEN code := Malformed
+  ELSIF (nameCount > MaxOut) OR (count > MaxOut)
+        OR (nameCount + count + 4 > MaxOut - w.used - w.reserved) THEN code := TooLarge
+  ELSE
+    i := 0; ok := ~ReservedHeader(name, nameCount);
+    WHILE ok & (i < nameCount) DO ok := Syntax.IsNameByte(name[i]); INC(i) END;
+    i := start;
+    WHILE ok & (i < start + count) DO
+      ch := value[i]; ok := (ch = 9) OR ((ch >= 32) & (ch # 127)); INC(i)
+    END;
+    IF ~ok THEN code := Malformed
+    ELSE
+      FOR i := 0 TO nameCount - 1 DO PutByte(w, name[i]) END;
+      PutByte(w, 58); PutByte(w, 32);
+      FOR i := start TO start + count - 1 DO PutByte(w, value[i]) END;
+      HeadCRLF(w); code := IO.Ok
+    END
+  END;
+  RETURN code
+END AddHeader;
+
+(** Complete the head. It is pending now and can be sent. IO.Ok, or BadState if no head was started. *)
+PROCEDURE EndHeaders*(VAR w: Writer): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF w.state # Building THEN code := BadState
+  ELSE
+    IF (w.mode = FixedMode) OR (w.mode = HeadMode) THEN
+      (* Content-Length: *)
+      Packed(w, 436F6E74656E742DH); Packed(w, 4C656E6774683A20H);
+      PutNumber(w, w.remaining, 10); HeadCRLF(w)
+    ELSIF w.mode = ChunkMode THEN
+      (* Transfer-Encoding: chunked *)
+      Packed(w, 5472616E73666572H); Packed(w, 2D456E636F64696EH);
+      Packed(w, 673A206368756E6BH); Packed(w, 6564H); HeadCRLF(w)
+    END;
+    IF w.close THEN
+      (* Connection: close *)
+      Packed(w, 436F6E6E65637469H); Packed(w, 6F6E3A20636C6F73H); Packed(w, 65H);
+      HeadCRLF(w)
+    END;
+    HeadCRLF(w); w.state := Streaming; code := IO.Ok
+  END;
+  RETURN code
+END EndHeaders;
+
+END HTTP.

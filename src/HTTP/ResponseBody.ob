@@ -1,0 +1,74 @@
+MODULE HTTP;
+IMPORT Bytes, IO;
+
+(* Reserve four hexadecimal digits and both CRLF pairs. At MaxOut = 8192
+   the accepted payload is at most 8184 bytes. No header can be stranded. *)
+(** Take the next bytes of the body from src[start] on. n says how many of count were taken, at most 8192, or 8184 of a body
+    in chunks. IO.Ok, IO.WouldBlock while something is pending: send that first, LengthMismatch if the body would get longer
+    than its head says or can have no bytes, BadState or InvalidRange. *)
+PROCEDURE Write*(VAR w: Writer; src: ARRAY OF BYTE; start, count: INTEGER;
+                 VAR n: INTEGER): INTEGER;
+VAR code, size: INTEGER;
+BEGIN
+  n := 0;
+  IF w.state # Streaming THEN code := BadState
+  ELSIF ~Bytes.ValidRange(LEN(src), start, count) THEN code := InvalidRange
+  ELSIF count = 0 THEN code := IO.Ok
+  ELSIF Pending(w) # 0 THEN code := IO.WouldBlock
+  ELSIF (w.mode = HeadMode) OR (w.mode = EmptyMode)
+      OR ((w.mode = FixedMode) & (count > w.remaining)) THEN code := LengthMismatch
+  ELSE
+    size := MaxOut;
+    IF w.mode = ChunkMode THEN DEC(size, 8) END;
+    IF count < size THEN size := count END;
+    w.used := 0; w.offset := 0;
+    IF w.mode = ChunkMode THEN
+      PutNumber(w, size, 16); PutByte(w, 13); PutByte(w, 10)
+    END;
+    Put(w.data, w.used, src, start, size);
+    INC(w.used, size);
+    IF w.mode = ChunkMode THEN PutByte(w, 13); PutByte(w, 10)
+    ELSE DEC(w.remaining, size)
+    END;
+    n := size; code := IO.Ok
+  END;
+  RETURN code
+END Write;
+
+(** Say that you send the next count bytes of the body yourself, from an array of your own and not through Write. So they need no
+    copy here. Only after StartFixed. IO.Ok, IO.WouldBlock while something is pending: that comes first, LengthMismatch if the body
+    would get longer than its head says or if this is not an answer with a fixed length, BadState or InvalidRange. *)
+PROCEDURE SkipBody*(VAR w: Writer; count: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF w.state # Streaming THEN code := BadState
+  ELSIF count < 0 THEN code := InvalidRange
+  ELSIF Pending(w) # 0 THEN code := IO.WouldBlock
+  ELSIF (w.mode # FixedMode) OR (count > w.remaining) THEN code := LengthMismatch
+  ELSE DEC(w.remaining, count); code := IO.Ok
+  END;
+  RETURN code
+END SkipBody;
+
+(** Say that the body is whole. IO.Ok, IO.WouldBlock while something is pending, LengthMismatch if bytes are missing, or
+    BadState. The end of a body in chunks is then pending too, and Sent is TRUE when it is taken. *)
+PROCEDURE EndResponse*(VAR w: Writer): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF w.state # Streaming THEN code := BadState
+  ELSIF Pending(w) # 0 THEN code := IO.WouldBlock
+  ELSIF (w.mode = FixedMode) & (w.remaining # 0) THEN code := LengthMismatch
+  ELSE
+    IF w.mode = ChunkMode THEN
+      w.used := 0; w.offset := 0;
+      PutByte(w, 48); PutByte(w, 13); PutByte(w, 10);
+      PutByte(w, 13); PutByte(w, 10);
+      w.state := Ending
+    ELSE w.state := SentState
+    END;
+    code := IO.Ok
+  END;
+  RETURN code
+END EndResponse;
+
+END HTTP.

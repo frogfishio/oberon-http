@@ -1,0 +1,430 @@
+(* Ask a web server: get a page, post data, save a file. HTTP.Message has the headers.
+
+   With https the server has to prove with its certificate that it is the host of the URL, and there is no way to turn that off. By
+   default credentials go over http only to this computer, which is judged by the address that is connected to and not by the name.
+
+   Copies of a Client share its one connection. Make one call at a time. *)
+(** Ask a web server: get a page, post data, save a file. HTTP.Message has the headers.
+    With https the server has to prove with its certificate that it is the host of the URL, and there is no way to turn that
+    off. Whether a certificate was revoked is not checked, and a server that has nothing newer than TLS 1.2 cannot be reached.
+    By default credentials go over http only to this computer, which is judged by the address that is connected to and not by
+    the name.
+    Copies of a Client share its one connection. Make one call at a time. *)
+MODULE HTTP.Client;
+IMPORT M := HTTP.Message, P := HTTP.ClientProtocol, Link := HTTP.Internal.Link, Wire := HTTP.Internal.Wire, Way := HTTP.Internal.Outgoing, Certificates := TLS.Certificates, Files := IO.Files, Bytes, IO, Time;
+
+CONST
+  (** Status 0: there is an answer, whatever its code. 404 is Ok too, except for Save and SaveTo. *)
+  Ok* = M.Ok;
+  (** Status 1: this is no URL that can be asked. A user or a password in it is refused. *)
+  InvalidUrl* = M.InvalidUrl;
+  (** Status 2: a scheme but http and https, the method CONNECT, or an answer in a coding that is not known. *)
+  Unsupported* = M.Unsupported;
+  (** Status 3: over a limit, see Options. *)
+  TooLarge* = M.TooLarge;
+  (** Status 4: a header has a name or a value that cannot be sent. *)
+  InvalidHeader* = M.InvalidHeader;
+  (** Status 11: the server may have done what the request says, or not. Never for GET and HEAD. *)
+  OutcomeUnknown* = M.OutcomeUnknown;
+  (** Status 13: credentials would cross the network unprotected, or a redirect leads from https to http. That request was not
+      sent. *)
+  NotEncrypted* = M.NotEncrypted;
+  (** Status 14: the name has no address. *)
+  NoHost* = M.NoHost;
+  (** Status 15: no server took the connection. *)
+  NoConnection* = M.NoConnection;
+  (** Status 16: the time was over, see Options. *)
+  TimedOut* = M.TimedOut;
+  (** Status 17: the connection broke. Over https also if it was cut before the server ended it properly. Save and SaveTo: or
+      nobody can tell whether the body is whole, see answer.mayBeCut. *)
+  Lost* = M.Lost;
+  (** Status 18: the other side does not follow HTTP, or sends the client to a place that is none. *)
+  Corrupt* = M.Corrupt;
+  (** Status 19: this client is not open, or no longer. *)
+  Closed* = M.Closed;
+  (** Status 20: an option, a method or a name server makes no sense. *)
+  InvalidRange* = M.InvalidRange;
+  (** Status 21: this variable is open already. *)
+  InvalidState* = M.InvalidState;
+  (** Status 22: there is not enough memory. *)
+  NoMemory* = M.NoMemory;
+  (** Status 24: more redirects than options.maxRedirects. The answer is the last redirect. *)
+  TooManyRedirects* = M.TooManyRedirects;
+  (** Status 30: the file /etc/hosts is there but cannot be read. It may redirect or block the name, so nobody was asked. *)
+  HostsUnreadable* = M.HostsUnreadable;
+  (** Status 31: the certificate does not prove that this is the server of the URL: a wrong name, expired, or from an issuer
+      that nobody trusts. answer.trust says which, and answer.why says it in words. Nothing was sent. *)
+  NotTrusted* = M.NotTrusted;
+  (** Status 32: the connection could not be protected, because the server does not speak TLS, broke off, or did not prove
+      that the certificate is its own. See answer.why. Nothing was sent. *)
+  NotSecure* = M.NotSecure;
+  (** Status 33: the server has nothing newer than TLS 1.2, and this client speaks TLS 1.3. *)
+  OldProtocol* = M.OldProtocol;
+  (** Status 34: the file with the certificates that the system trusts was not found or cannot be read. Install it, often the
+      package ca-certificates. This comes also if options.roots has some, because the program asked for both: if only those
+      shall count, set options.trustSystem to FALSE. *)
+  NoSystemRoots* = M.NoSystemRoots;
+  (** Status 25: Save could not write or replace the file. *)
+  CannotWrite* = M.CannotWrite;
+  (** Status 26: the server answered Save with a code outside 200 to 299. See answer.code and answer.body. *)
+  NotSaved* = M.NotSaved;
+
+  (** For options.longestMillis: a call may take as long as something moves. *)
+  Unlimited* = 9223372036854775807;
+
+  MostRate = 1000000000;                   (* so that rate times time fits a number *)   (* LIMITS.md#rate-times-time *)
+  BlockSize = 16384;   (* LIMITS.md#blocks-for-moving *)
+
+TYPE
+  (** How a client behaves. Fill it with Defaults and then change what you need.
+      timeoutMillis is for each call, 30000. A longer transfer goes on as long as leastRate, 1024 bytes a second, moves in
+      each such time. Only the request and the body of an answer count. longestMillis, Unlimited, ends the call whatever
+      moves: 5000 to be back within 5 s.
+      maxBody is for answer.body, 8388608 bytes, and maxSave for a file, 4294967296 bytes. maxRedirects, 5, is for GET and
+      HEAD: with 0 the redirect itself is the answer.
+      nameServers has numeric addresses with spaces between. If it is empty, those of the system are asked.
+      roots has the authorities to trust for https besides those of the system, such as that of your company: fill it with
+      TLS.Certificates.LoadFile. What somebody added to the keychain of macOS is not seen, so it has to go in here too.
+      trustSystem, TRUE: if it is FALSE, only roots count, and Open gives InvalidRange if there are none.
+      allowUnencryptedPassword, FALSE: over http, Authorization, Cookie and secret headers go only to this computer.
+      allowUnknownLength, FALSE: Save keeps no body that may be cut off, see answer.mayBeCut. *)
+  Options* = RECORD
+    timeoutMillis*: INTEGER;
+    leastRate*: INTEGER;
+    longestMillis*: INTEGER;
+    maxBody*: INTEGER;
+    maxSave*: INTEGER;
+    maxRedirects*: INTEGER;
+    nameServers*: STRING;
+    roots*: Certificates.List;
+    trustSystem*: BOOLEAN;
+    allowUnencryptedPassword*: BOOLEAN;
+    allowUnknownLength*: BOOLEAN
+  END;
+
+  (** A request for Send and SaveTo. method is in capitals, such as PUT. url is whole: http://localhost:8080/tide?day=1.
+      headers come from HTTP.Message.Add, and from AddSecret for what no other server may see. body may be empty. *)
+  Request* = RECORD
+    method*: STRING;
+    url*: STRING;
+    headers*: M.Headers;
+    body*: BYTES
+  END;
+
+  (** What a call gives. code, reason, headers, body and mayBeCut are those of HTTP.Message.Answer. code is 0 if there was no
+      whole answer. After TooManyRedirects, or if a redirect led nowhere, it is the answer with the redirect.
+      url is where it came from after the redirects, and redirects how many there were. sentTwice says that a GET or HEAD was
+      sent again, because the server had just closed the kept connection. saved is the number of bytes that Save put into the
+      file, -1 if it left the file alone.
+      why is one sentence about what went wrong, safe to print, and empty after Ok. trust is 0, or after NotTrusted what is
+      wrong with the certificate: TLS.Certificates.WrongHost, Expired, NotYetValid, UnknownIssuer or another status of that
+      module. *)
+  Answer* = RECORD (M.Answer)
+    url*: STRING;
+    redirects*: INTEGER;
+    sentTwice*: BOOLEAN;
+    saved*: INTEGER;
+    why*: STRING;
+    trust*: INTEGER
+  END;
+
+  (** A client with one connection that it keeps for the next call. Open fills it and Close ends it. A copy is the same
+      client. *)
+  Client* = RECORD id: INTEGER END;
+
+  Handle = POINTER TO State;
+  State = RECORD
+    id: INTEGER; options: Options; next: Handle;
+    wire: Way.Connection; session: P.Session; place: Link.Place;     (* where wire leads *)
+    trust: Way.Trust; why: Way.Reason;
+    (* The answer to the request that is under way. *)
+    moved: INTEGER;                        (* bytes that count for leastRate, since the time was set *)
+    known: BOOLEAN; answer: M.Answer; body: BYTES;
+    isSaving, toFile, broken, isCut: BOOLEAN; file: Files.File; saved: INTEGER
+  END;
+
+VAR clients: Handle; lastId: INTEGER;
+
+(* ---- One request and its answer ---- *)
+
+
+(* A piece of the body. *)
+PROCEDURE Store(s: Handle; block: ARRAY OF BYTE; part: Bytes.Range);
+VAR some: Bytes.Range; sent: INTEGER;
+BEGIN
+  IF s.toFile THEN
+    IF Files.WriteAllRange(s.file, block, part, sent) = IO.Ok THEN INC(s.saved, part.count) ELSE s.broken := TRUE; P.Stop(s.session, Lost) END
+  ELSE
+    some := part;
+    IF s.isSaving & (part.count > s.options.maxBody - LEN(s.body)) THEN some.count := s.options.maxBody - LEN(s.body); s.isCut := TRUE END;
+    Wire.Append(s.body, block, some); IF s.isCut THEN P.Stop(s.session, Lost) END
+  END
+END Store;
+
+(* Take in what has arrived. FALSE if nothing had. *)
+PROCEDURE Take(s: Handle): BOOLEAN;
+VAR block: ARRAY BlockSize OF BYTE; code, count, at, used: INTEGER; part: Bytes.Range;
+BEGIN
+  code := Way.Read(s.wire, block, count);
+  IF code = Way.Ok THEN
+    WHILE at < count DO
+      P.Feed(s.session, block, at, count - at, used, part); INC(at, used);
+      IF ~s.known & P.HasAnswer(s.session) THEN
+        s.known := TRUE; ASSERT(P.GetAnswer(s.session, s.answer) = P.Ok);
+        (* Nobody asked for a part of the file, so 206 is not the file. *)
+        s.toFile := s.isSaving & (s.answer.code >= 200) & (s.answer.code < 300) & (s.answer.code # 206)   (* LIMITS.md#fixed-by-the-standards *)
+      END;
+      INC(s.moved, part.count); IF part.count > 0 THEN Store(s, block, part) END
+    END
+  ELSIF code = Way.Ended THEN P.Ended(s.session); IF s.wire.isSecure THEN s.answer.mayBeCut := FALSE END
+  ELSIF code # Way.Later THEN P.Stop(s.session, Lost) END
+RETURN code # Way.Later
+END Take;
+
+(* The time is over, and too little has moved in it. If it was enough, a new one begins. *)
+PROCEDURE IsLate(s: Handle): BOOLEAN;
+VAR clock: Time.Clock; now: Time.Instant;
+BEGIN Time.Now(clock, now)
+RETURN ~Way.InTimeAt(s.wire, now, s.moved, s.options.leastRate, s.options.timeoutMillis)
+END IsLate;
+
+(* Go on until the answer is here or never comes. *)
+PROCEDURE Run(s: Handle);
+VAR block: ARRAY BlockSize OF BYTE; code, count, gone, step: INTEGER; stuck: BOOLEAN;
+BEGIN
+  step := P.Step(s.session);
+  WHILE (step = P.Sending) OR (step = P.Waiting) DO
+    IF IsLate(s) THEN P.Stop(s.session, TimedOut)
+    ELSIF (step = P.Sending) & ~stuck THEN
+      P.Output(s.session, block, count); code := Way.Write(s.wire, block, count, gone); P.Sent(s.session, gone); INC(s.moved, gone);
+      IF code = Way.Later THEN
+        (* A server may answer before the end of the request, and read no more. *)
+        IF ~Take(s) & ~Way.Await(s.wire, Way.Both) THEN P.Stop(s.session, Lost) END
+      ELSIF code # Way.Ok THEN
+        (* It may have said why. *)
+        stuck := TRUE
+      END
+    ELSIF ~Take(s) & ~Way.Await(s.wire, Way.Readable) THEN P.Stop(s.session, Lost) END;
+    step := P.Step(s.session)
+  END;
+  IF step # P.Ready THEN Way.Close(s.wire) END
+END Run;
+
+PROCEDURE Connect(s: Handle; place: Link.Place; localOnly: BOOLEAN): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  Way.Close(s.wire); IF place.isSecure THEN status := Way.Prepare(s.trust, s.why) END;
+  IF status = Ok THEN status := Way.Connect(s.wire, place.name, place.port, s.options.nameServers, localOnly) END;
+  IF (status = Ok) & place.isSecure THEN status := Way.Protect(s.wire, place.name, s.trust, s.why) END;
+  IF status = Ok THEN P.Open(s.session); s.place := place END
+RETURN status
+END Connect;
+
+(* The connection is open and leads to the right server. *)
+PROCEDURE Ask(s: Handle; request: P.Request): INTEGER;
+VAR none: BYTES; status: INTEGER;
+BEGIN
+  s.known := FALSE; s.toFile := FALSE; s.isCut := FALSE; s.body := none;
+  status := P.Ask(s.session, request); IF status = Ok THEN Run(s); status := P.Status(s.session) END
+RETURN status
+END Ask;
+
+(* One request without redirects. Over the kept connection, unless the server has closed it while nobody used it. *)
+PROCEDURE Exchange(s: Handle; request: P.Request; place: Link.Place; VAR sentTwice: BOOLEAN): INTEGER;
+VAR status: INTEGER; localOnly: BOOLEAN;
+BEGIN
+  localOnly := M.HasSecret(request.headers) & ~place.isSecure & ~s.options.allowUnencryptedPassword;
+  IF s.wire.isOpen & (~Link.SameServer(s.place, place) OR localOnly & ~s.wire.isLocal OR Take(s)) THEN Way.Close(s.wire) END;
+  s.known := FALSE; status := Ok;
+  IF ~s.wire.isOpen THEN status := Connect(s, place, localOnly) END;
+  IF status = Ok THEN
+    status := Ask(s, request);
+    (* The server closed it just now. *)
+    IF P.MayRepeat(s.session) THEN
+      status := Connect(s, place, localOnly);
+      IF status = Ok THEN sentTwice := TRUE; status := Ask(s, request) END
+    END
+  END
+RETURN status
+END Exchange;
+
+(* ---- A call ---- *)
+
+PROCEDURE IsRedirect(code: INTEGER): BOOLEAN;
+RETURN (code = 301) OR (code = 302) OR (code = 303) OR (code = 307) OR (code = 308)
+END IsRedirect;
+
+(* Ask, and follow the redirects. answer has the last whole answer that nothing was asked after. *)
+PROCEDURE Travel(s: Handle; request: P.Request; start: Link.Place; VAR answer: Answer): INTEGER;
+VAR ask: P.Request; place, next: Link.Place; status: INTEGER; location: BYTES; going, follows, sentTwice: BOOLEAN; blank: Answer; redirects: INTEGER;
+BEGIN
+  ask := request; place := start; follows := (s.options.maxRedirects > 0) & ((ask.method = "GET") OR (ask.method = "HEAD")) & (LEN(ask.body) = 0);
+  REPEAT
+    going := FALSE; ask.host := place.host; ask.target := place.target;
+    status := Exchange(s, ask, place, sentTwice); answer := blank; answer.saved := -1; answer.url := place.url; answer.redirects := redirects; answer.sentTwice := sentTwice;
+    IF s.isCut THEN status := Ok; s.answer.mayBeCut := TRUE END;
+    IF status = Ok THEN
+      answer.code := s.answer.code; answer.reason := s.answer.reason; answer.headers := s.answer.headers; answer.mayBeCut := s.answer.mayBeCut; answer.body := s.body;
+      IF follows & IsRedirect(answer.code) & P.RawHeader(s.session, "Location", location) THEN
+        IF redirects = s.options.maxRedirects THEN status := TooManyRedirects ELSE status := Link.Follow(place, location, next) END;
+        IF status = Ok THEN
+          (* What was meant for one server is for no other, and not for the first one again that another has named. *)
+          IF ~Link.SameServer(place, next) THEN M.DropSecrets(ask.headers) END;
+          place := next; INC(redirects); going := TRUE
+        END
+      END
+    END
+  UNTIL ~going;
+  answer.why := s.why.text; answer.trust := s.why.status
+RETURN status
+END Travel;
+
+PROCEDURE Find(id: INTEGER): Handle;
+VAR s: Handle;
+BEGIN s := clients; WHILE (s # NIL) & (s.id # id) DO s := s.next END
+RETURN s
+END Find;
+
+(* Everything about the request is checked before anything is looked up, sent or written. *)
+PROCEDURE Begin(c: Client; request: Request; maxBody: INTEGER; VAR s: Handle; VAR ask: P.Request; VAR place: Link.Place; VAR answer: Answer): INTEGER;
+VAR status: INTEGER; blank: Answer; none: Way.Reason;
+BEGIN
+  answer := blank; answer.saved := -1; s := Find(c.id);
+  IF s = NIL THEN status := Closed ELSE status := Link.Parse(request.url, place) END;
+  IF status = Ok THEN
+    answer.url := place.url; ask.method := request.method; ask.host := place.host; ask.target := place.target; ask.headers := request.headers; ask.body := request.body; ask.maxBody := maxBody;
+    status := P.Check(ask)
+  END;
+  IF status = Ok THEN s.moved := 0; s.why := none; Way.SetLongest(s.wire, s.options.longestMillis); Way.SetTime(s.wire, s.options.timeoutMillis) END
+RETURN status
+END Begin;
+
+(* Fill answer.why if nobody closer to the matter has. *)
+PROCEDURE Explain(status: INTEGER; VAR answer: Answer);
+BEGIN IF status = Ok THEN answer.why := "" ELSIF answer.why = "" THEN answer.why := M.Describe(status) END
+END Explain;
+
+(** Send a request with any method and headers of your own, and wait for the whole answer. Ok means that there is an answer,
+    whatever its code. Redirects are followed for GET and HEAD without a body.
+    OutcomeUnknown means that the request was sent and no answer came: ask the server before you send it again. The client
+    stays usable after every status. *)
+PROCEDURE Send*(VAR c: Client; request: Request; VAR answer: Answer): INTEGER;
+VAR s: Handle; status: INTEGER; ask: P.Request; place: Link.Place; none: BYTES; room: INTEGER;
+BEGIN
+  s := Find(c.id); IF s # NIL THEN room := s.options.maxBody END;
+  status := Begin(c, request, room, s, ask, place, answer);
+  IF status = Ok THEN s.isSaving := FALSE; status := Travel(s, ask, place, answer); s.body := none END;
+  Explain(status, answer)
+RETURN status
+END Send;
+
+(*! For one page only use Fetch, which needs no Open and Close. *)
+(** Get a page: status := Get(c, url, answer). Ok means that there is an answer, whatever its code: look at answer.code. *)
+PROCEDURE Get*(VAR c: Client; url: STRING; VAR answer: Answer): INTEGER;
+VAR request: Request;
+BEGIN request.method := "GET"; request.url := url
+RETURN Send(c, request, answer)
+END Get;
+
+(** Send body to url with POST. contentType says what it is, such as application/json. The results are those of Send. *)
+PROCEDURE Post*(VAR c: Client; url, contentType: STRING; body: BYTES; VAR answer: Answer): INTEGER;
+VAR request: Request; status: INTEGER; blank: Answer;
+BEGIN
+  request.method := "POST"; request.url := url; request.body := body; status := M.Add(request.headers, "Content-Type", contentType);
+  IF status = Ok THEN status := Send(c, request, answer) ELSE answer := blank; answer.saved := -1; Explain(status, answer) END
+RETURN status
+END Post;
+
+(* ---- Into a file ---- *)
+
+(** Put the answer to any request but HEAD into the file with the name path. The file is there, or replaced, in one step at
+    the end, and only if this is Ok: then the server answered with a code from 200 to 299 and the body is whole. After any
+    other status the file is as it was.
+    NotSaved: another code came, and answer.body has what the server says about it, at most maxBody bytes. Lost: also if
+    nobody can tell whether the body is whole, see answer.mayBeCut. CannotWrite: the file could not be written. *)
+PROCEDURE SaveTo*(VAR c: Client; request: Request; path: STRING; VAR answer: Answer): INTEGER;
+VAR s: Handle; status, ignored: INTEGER; ask: P.Request; place: Link.Place; replacement: Files.Replacement; report: Files.Report; room: INTEGER; none: BYTES;
+BEGIN
+  s := Find(c.id); IF s # NIL THEN room := s.options.maxSave END;
+  status := Begin(c, request, room, s, ask, place, answer);
+  IF (status = Ok) & (request.method = "HEAD") THEN status := InvalidRange END;
+  IF status = Ok THEN
+    (* Before the request, because there is no use in one if the file cannot be written. *)
+    IF Files.BeginReplace(replacement, s.file, path, report) # IO.Ok THEN status := CannotWrite
+    ELSE
+      s.isSaving := TRUE; s.broken := FALSE; s.saved := 0;
+      status := Travel(s, ask, place, answer);
+      IF s.broken THEN status := CannotWrite
+      ELSIF status = Ok THEN IF ~s.toFile THEN status := NotSaved ELSIF answer.mayBeCut & ~s.options.allowUnknownLength THEN status := Lost END END;
+      IF status # Ok THEN ignored := Files.CancelReplace(replacement, report)
+      ELSIF Files.FinishReplace(replacement, report) = IO.Ok THEN answer.saved := s.saved
+      ELSE status := CannotWrite END;
+      s.isSaving := FALSE; s.body := none
+    END
+  END;
+  Explain(status, answer)
+RETURN status
+END SaveTo;
+
+(*! For a large file use this and not Get, which keeps the whole body in memory. *)
+(** Download url into the file with the name path. It works like SaveTo, with a GET and without headers of your own. *)
+PROCEDURE Save*(VAR c: Client; url, path: STRING; VAR answer: Answer): INTEGER;
+VAR request: Request;
+BEGIN request.method := "GET"; request.url := url
+RETURN SaveTo(c, request, path, answer)
+END Save;
+
+(* ---- Open and close ---- *)
+
+(** Fill options with the usual values. Call this first, and then change what you need. Options that were never filled do not
+    mean that there are no limits: Open refuses them. *)
+PROCEDURE Defaults*(VAR options: Options);
+VAR blank: Options;
+BEGIN options := blank; options.timeoutMillis := 30000; options.leastRate := 1024; options.longestMillis := Unlimited; options.maxBody := 8388608; options.maxSave := 4294967296; options.maxRedirects := 5; options.trustSystem := TRUE   (* LIMITS.md#defaults-of-the-client *)
+END Defaults;
+
+(** Make a client. Nothing is sent yet: the first call connects. Ok, InvalidRange for the options, InvalidState if c is open
+    already, or NoMemory. Call Close when you are done. *)
+PROCEDURE Open*(VAR c: Client; options: Options): INTEGER;
+VAR s: Handle; status: INTEGER;
+BEGIN
+  IF Find(c.id) # NIL THEN status := InvalidState
+  ELSIF (options.timeoutMillis < 1) OR (options.timeoutMillis > Way.MaxMillis) OR (options.leastRate < 1) OR (options.leastRate > MostRate) OR (options.longestMillis < 1)
+    OR (options.maxBody < 1) OR (options.maxSave < 1) OR (options.maxRedirects < 0) OR ~options.trustSystem & (Certificates.Count(options.roots) = 0) THEN status := InvalidRange
+  ELSE
+    NEW(s);
+    IF s = NIL THEN status := NoMemory
+    ELSE status := Ok; INC(lastId); s.id := lastId; s.options := options; s.trust.roots := options.roots; s.trust.withSystem := options.trustSystem; s.next := clients; clients := s; c.id := s.id END
+  END
+RETURN status
+END Open;
+
+(** End the connection and the client, and with it every copy. Does nothing to a client that is not open. *)
+PROCEDURE Close*(VAR c: Client);
+VAR s, p: Handle;
+BEGIN
+  s := Find(c.id);
+  IF s # NIL THEN
+    Way.Close(s.wire);
+    IF clients = s THEN clients := s.next ELSE p := clients; WHILE p.next # s DO p := p.next END; p.next := s.next END;
+    FREE(s)
+  END;
+  c.id := 0
+END Close;
+
+(*! The shortest way to read one page. For several pages from one server, headers or limits of your own use Open, Get and
+    Close. *)
+(** Get one page with the usual options and without a client: status := Fetch(url, answer). Each call connects anew. *)
+PROCEDURE Fetch*(url: STRING; VAR answer: Answer): INTEGER;
+VAR c: Client; options: Options; status: INTEGER; blank: Answer;
+BEGIN
+  Defaults(options); status := Open(c, options);
+  IF status = Ok THEN status := Get(c, url, answer); Close(c) ELSE answer := blank; answer.saved := -1; Explain(status, answer) END
+RETURN status
+END Fetch;
+
+(** A status in words. answer.why says more about a call. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+RETURN M.Describe(status)
+END Describe;
+END HTTP.Client.

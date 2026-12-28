@@ -1,0 +1,413 @@
+(** The server's side of an HTTP connection, without the connection: bytes in, bytes out. HTTP.Server moves them over TCP, and
+    anything else that carries bytes in order could do the same. Nothing here waits.
+    Write what Output gives and say so with Sent. Hand in what arrives with Feed. Step says what comes next. A request that
+    breaks the rules is answered here, with 400 or a closer code, and is the last one of its connection. The statuses are
+    those of HTTP.Message. *)
+MODULE HTTP.ServerProtocol;
+IMPORT HTTP, M := HTTP.Message, IO, Bytes, Managed := Bytes.Managed, Text;
+
+CONST
+  (** Done. For the statuses in general see HTTP.Message. *)
+  Ok* = M.Ok;
+  (** The code 205 cannot be sent. *)
+  Unsupported* = M.Unsupported;
+  (** The head of the answer is over a limit. *)
+  TooLarge* = M.TooLarge;
+  (** A header of the answer cannot be sent. Nothing went out, so reply again. See HTTP.Message.Add. *)
+  InvalidHeader* = M.InvalidHeader;
+  (** For Stop, and then from Failure: the time is over. *)
+  TimedOut* = M.TimedOut;
+  (** From Failure: the connection ended in the middle of a request. Also for Stop. *)
+  Lost* = M.Lost;
+  (** From Failure: the connection ended between two requests, as it should. *)
+  Closed* = M.Closed;
+  (** An argument makes no sense, or the body is longer or shorter than Start said. *)
+  InvalidRange* = M.InvalidRange;
+  (** There is no request now that this call could answer. *)
+  InvalidState* = M.InvalidState;
+
+  (* What Step gives. The names that ClientProtocol has too mean the same there. *)
+  (** A request is complete: call GetRequest, and then Reply or Start. *)
+  Ready* = 0;
+  (** Output has bytes to send. *)
+  Sending* = 1;
+  (** For a request or for the rest of it: call Feed. *)
+  Waiting* = 2;
+  (** The connection is of no more use: close it. *)
+  Over* = 4;
+  (** After Start: call Write or End. *)
+  Writing* = 5;
+
+  (** The length for Start if you do not know it yet. *)
+  Unknown* = -1;
+  Usual = 256;                    (* most headers are not longer *)   (* LIMITS.md#blocks-for-moving *)
+
+TYPE
+  (** What a session allows. maxBody is the number of bytes that a body may have; more is refused with 413. maxHead is for the
+      first line and the headers, up to HTTP.MaxHead, and 0 means HTTP.DefaultHead; more is refused with 414 or 431.
+      hosts has the values of Host that are served, with blanks between them, as in HTTP.Message.IsAmong. Others get 421.
+      Empty for all.
+      origins says where the web pages come from that may send a request which can change something, that is, any but GET,
+      HEAD and OPTIONS. It works as in HTTP.Message.IsOriginAmong, and self means http:// with the Host of the request. Others
+      get 403, unless the request has no Origin. Empty for all. *)
+  Setup* = RECORD
+    maxBody*: INTEGER;
+    maxHead*: INTEGER;
+    hosts*: STRING;
+    origins*: STRING
+  END;
+
+  (** The state of one connection. Open begins it. It holds no socket and needs no closing. *)
+  Session* = RECORD
+    isOpen, over, hasRequest, replied, closing, begun, toHead, streaming, unbounded, chunked, ending: BOOLEAN;
+    failure, refused, now, left: INTEGER; why: STRING; setup: Setup;
+    parser: HTTP.Parser; request: M.Request;
+    interim: STRING; interimAt: INTEGER;                (* 100 Continue *)
+    date: STRING; dated: INTEGER;                       (* the time dated as Date has it. Many answers have the same *)
+    writer: HTTP.Writer; content: BYTES; contentAt: INTEGER
+  END;
+
+(* An answer that was not finished: it could not be made, or it was for HEAD. *)
+PROCEDURE Clear(VAR s: Session);
+VAR blank: HTTP.Writer;
+BEGIN s.writer := blank
+END Clear;
+
+PROCEDURE Next(VAR s: Session);
+VAR none: BYTES; blank: M.Request;
+BEGIN
+  IF s.replied & ~HTTP.Sent(s.writer) THEN Clear(s) END;
+  s.hasRequest := FALSE; s.replied := FALSE; s.begun := FALSE; s.toHead := FALSE; s.streaming := FALSE; s.unbounded := FALSE; s.chunked := FALSE; s.ending := FALSE;
+  s.left := 0; s.content := none; s.contentAt := 0; s.request := blank; s.interim := ""; s.interimAt := 0;
+  ASSERT(HTTP.Reset(s.parser, s.setup.maxBody))
+END Next;
+
+(** Begin a new connection. Ok, or InvalidRange if maxBody is negative or maxHead is over HTTP.MaxHead. *)
+PROCEDURE Open*(VAR s: Session; setup: Setup): INTEGER;
+VAR status, head: INTEGER; fresh: HTTP.Writer;
+BEGIN
+  head := setup.maxHead; IF head = 0 THEN head := HTTP.DefaultHead END;
+  IF (setup.maxBody < 0) OR ~HTTP.LimitHead(s.parser, head) THEN status := InvalidRange
+  ELSE s.setup := setup; s.setup.maxHead := head; s.why := ""; s.isOpen := TRUE; s.over := FALSE; s.closing := FALSE; s.failure := Ok; s.refused := 0; s.now := 0; s.writer := fresh; s.replied := FALSE; Next(s) END
+RETURN status
+END Open;
+
+(** The time in seconds since 1970, for the Date of the answers. Without it they have none. Call it before each answer. *)
+PROCEDURE SetTime*(VAR s: Session; seconds: INTEGER);
+BEGIN s.now := seconds
+END SetTime;
+
+PROCEDURE Pending(s: Session): BOOLEAN;
+RETURN (s.interimAt < LEN(s.interim)) OR s.replied & ((HTTP.Pending(s.writer) > 0) OR (s.contentAt < LEN(s.content)))
+END Pending;
+
+(** What to do now: Ready, Sending, Waiting, Writing or Over. *)
+PROCEDURE Step*(s: Session): INTEGER;
+VAR step: INTEGER;
+BEGIN
+  IF s.over OR ~s.isOpen THEN step := Over ELSIF Pending(s) THEN step := Sending ELSIF s.replied THEN step := Writing
+  ELSIF s.hasRequest & HTTP.Complete(s.parser) THEN step := Ready ELSE step := Waiting END
+RETURN step
+END Step;
+
+PROCEDURE Finish(VAR s: Session; reason: INTEGER);
+VAR none: BYTES;
+BEGIN IF ~s.over THEN s.over := TRUE; s.failure := reason; s.content := none; s.interim := "" END
+END Finish;
+
+(* ---- Answering ---- *)
+
+PROCEDURE Lay(VAR w: HTTP.Writer; VAR line: ARRAY OF BYTE; name, value: STRING): INTEGER;
+VAR i, n, status: INTEGER;
+BEGIN
+  n := LEN(name); FOR i := 0 TO n - 1 DO line[i] := ORD(name[i]) END; FOR i := 0 TO LEN(value) - 1 DO line[n + i] := ORD(value[i]) END;
+  i := HTTP.AddHeader(w, line, n, line, n, LEN(value)); IF i = HTTP.TooLarge THEN status := TooLarge ELSIF i # IO.Ok THEN status := InvalidHeader END
+RETURN status
+END Lay;
+
+PROCEDURE AddLong(VAR w: HTTP.Writer; name, value: STRING): INTEGER;
+VAR line: ARRAY HTTP.MaxOut OF BYTE; status: INTEGER;
+BEGIN IF LEN(name) + LEN(value) > LEN(line) THEN status := TooLarge ELSE status := Lay(w, line, name, value) END
+RETURN status
+END AddLong;
+
+(* An array is cleared each time, so the large one is only for a header that needs it. *)
+PROCEDURE AddHeader(VAR w: HTTP.Writer; name, value: STRING): INTEGER;
+VAR line: ARRAY Usual OF BYTE; status: INTEGER;
+BEGIN IF LEN(name) + LEN(value) > LEN(line) THEN status := AddLong(w, name, value) ELSE status := Lay(w, line, name, value) END
+RETURN status
+END AddHeader;
+
+(* The head of an answer. The connection stays only if the request is complete and both sides want it. A client of HTTP/1.0
+   is told when it stays, and gets no chunks: there the end of the connection is the end of a body of unknown length. *)
+PROCEDURE Begin(VAR s: Session; code, length: INTEGER; headers: M.Headers): INTEGER;
+VAR status, i, done: INTEGER; close, isOld: BOOLEAN; name, value: STRING;
+BEGIN
+  isOld := HTTP.IsOld(s.parser); close := s.closing OR ~HTTP.Complete(s.parser) OR ~HTTP.KeepAlive(s.parser) OR isOld & (length = Unknown);
+  IF (code < 200) OR (code > 599) OR (length < Unknown) THEN status := InvalidRange
+  ELSIF code = 205 THEN status := Unsupported
+  ELSIF (code = 204) OR (code = 304) THEN IF length > 0 THEN status := InvalidRange ELSE done := HTTP.StartEmpty(s.writer, code, close) END
+  ELSIF (length = Unknown) & isOld THEN done := HTTP.StartOpen(s.writer, code)
+  ELSIF length = Unknown THEN done := HTTP.StartChunked(s.writer, code, close)
+  ELSIF s.toHead THEN done := HTTP.StartHead(s.writer, code, length, close)
+  ELSE done := HTTP.StartFixed(s.writer, code, length, close) END;
+  IF status = Ok THEN
+    ASSERT(done = IO.Ok); IF isOld & ~close THEN ASSERT(HTTP.AddKeepAlive(s.writer) = IO.Ok) END;
+    IF (s.now > 0) & ~M.Find(headers, "Date", value) THEN IF s.dated # s.now THEN s.dated := s.now; s.date := M.FormatDate(s.now) END; status := AddHeader(s.writer, "Date", s.date) END;
+    WHILE (status = Ok) & M.Get(headers, i, name, value) DO status := AddHeader(s.writer, name, value); INC(i) END;
+    IF status # Ok THEN Clear(s) END
+  END;
+  IF status = Ok THEN
+    ASSERT(HTTP.EndHeaders(s.writer) = IO.Ok); s.replied := TRUE; s.closing := close;
+    s.unbounded := (length = Unknown) & (code # 204) & (code # 304); s.chunked := s.unbounded & ~isOld; s.left := length; IF length < 0 THEN s.left := 0 END
+  END
+RETURN status
+END Begin;
+
+(* What comes after the last byte of an answer. *)
+PROCEDURE Refill(VAR s: Session);
+BEGIN
+  IF s.replied & ~s.over & s.ending & ~Pending(s) THEN
+    IF s.chunked & ~s.toHead & ~HTTP.Sent(s.writer) THEN ASSERT(HTTP.EndResponse(s.writer) = IO.Ok); s.chunked := FALSE
+    ELSIF s.closing THEN Finish(s, Ok)
+    ELSE
+      IF ~s.toHead & ~HTTP.Sent(s.writer) THEN ASSERT(HTTP.EndResponse(s.writer) = IO.Ok) END;
+      Next(s)
+    END
+  END
+END Refill;
+
+(** The whole answer. Date and Content-Length are added, and an answer to HEAD goes without the body. It may come before the
+    request is complete, when HasRequest is TRUE: then it is the last one of this connection. Ok, InvalidState if there is no
+    request or it has its answer, InvalidHeader, TooLarge, Unsupported or InvalidRange, and then nothing was sent and you can
+    still reply. *)
+PROCEDURE Reply*(VAR s: Session; code: INTEGER; headers: M.Headers; body: BYTES): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF s.over OR ~s.hasRequest OR s.replied THEN status := InvalidState ELSE status := Begin(s, code, LEN(body), headers) END;
+  IF status = Ok THEN s.ending := TRUE; IF ~s.toHead THEN s.content := body END; s.contentAt := 0; s.left := 0; Refill(s) END
+RETURN status
+END Reply;
+
+(** Begin an answer in pieces. length is that of the body, or Unknown. Call Write next, and then End. The results are those of
+    Reply. *)
+PROCEDURE Start*(VAR s: Session; code, length: INTEGER; headers: M.Headers): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF s.over OR ~s.hasRequest OR s.replied THEN status := InvalidState ELSE status := Begin(s, code, length, headers) END;
+  IF status = Ok THEN s.streaming := TRUE END
+RETURN status
+END Start;
+
+(** The next piece of the body, count bytes from data[start] on. taken says how many were taken: it can be less than count,
+    and is 0 while Step is Sending. Ok, InvalidState without Start, or InvalidRange if the body would get longer than Start
+    said. *)
+PROCEDURE Write*(VAR s: Session; data: ARRAY OF BYTE; start, count: INTEGER; VAR taken: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  taken := 0;
+  IF s.over OR ~s.streaming OR s.ending THEN status := InvalidState
+  ELSIF ~Bytes.ValidRange(LEN(data), start, count) OR ~s.unbounded & (count > s.left) THEN status := InvalidRange
+  ELSIF (count > 0) & ~Pending(s) THEN
+    IF s.toHead THEN taken := count ELSE ASSERT(HTTP.Write(s.writer, data, start, count, taken) = IO.Ok) END;
+    IF ~s.unbounded THEN DEC(s.left, taken) END
+  END
+RETURN status
+END Write;
+
+(** The body is complete: look at taken of the last Write first, because nobody else knows whether that was all of it. If it is shorter than
+    Start said, this gives InvalidRange and the connection is over, which is how the client can see it. *)
+PROCEDURE End*(VAR s: Session): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF s.over OR ~s.streaming OR s.ending THEN status := InvalidState
+  ELSIF (s.left > 0) & ~s.toHead THEN status := InvalidRange; Finish(s, InvalidRange)
+  ELSE s.ending := TRUE; Refill(s) END
+RETURN status
+END End;
+
+(* ---- Receiving ---- *)
+
+(* Foreign text for people to read: cut, and without anything that could disturb a terminal or a log. *)
+PROCEDURE Quote(text: STRING): STRING;
+VAR i: INTEGER; clean: STRING;
+BEGIN
+  WHILE (i < LEN(text)) & (i < 100) DO IF (ORD(text[i]) > 32) & (ORD(text[i]) < 127) THEN clean := clean + STR(text[i]) ELSE clean := clean + "?" END; INC(i) END;   (* LIMITS.md#foreign-text-in-a-log *)
+  IF i < LEN(text) THEN clean := clean + "..." END
+RETURN "'" + clean + "'"
+END Quote;
+
+(* What the person who runs the server needs to know about a refusal. *)
+PROCEDURE Explain(s: Session; code: INTEGER): STRING;
+VAR text, origin: STRING;
+BEGIN
+  CASE code OF
+    400: text := "the request breaks the rules of HTTP, or its path or query cannot be decoded"
+  | 403: ASSERT(M.Find(s.request.headers, "Origin", origin)); text := "a page of " + Quote(origin) + " sent it, which is not among the origins"
+  | 408: text := "the request came too slowly"
+  | 413: text := "the body is longer than " + Text.FromInt(s.setup.maxBody) + " bytes"
+  | 414: text := "the first line is longer than the " + Text.FromInt(s.setup.maxHead) + " bytes of a head"
+  | 417: text := "the request expects something else than 100-continue"
+  | 421: text := "it is for the host " + Quote(s.request.host) + ", which is not among the hosts"
+  | 431: text := "the head is longer than " + Text.FromInt(s.setup.maxHead) + " bytes"
+  | 501: text := "CONNECT, or a transfer coding other than chunked"
+  | 503: text := "no answer was ready in time"
+  | 505: text := "another version of HTTP"
+  ELSE text := "refused" END
+RETURN text
+END Explain;
+
+PROCEDURE Turn(VAR s: Session; code: INTEGER);
+VAR none: M.Headers; nothing: BYTES;
+BEGIN s.refused := code; s.why := Explain(s, code); s.closing := TRUE; IF s.interimAt = 0 THEN s.interim := "" END; ASSERT(Begin(s, code, 0, none) = Ok); s.ending := TRUE; s.content := nothing; s.contentAt := 0; Refill(s)
+END Turn;
+
+(* A browser says from which page a request comes. A page elsewhere could otherwise make it change something here, with all
+   the rights of the person in front of it. Programs that are no browsers send no Origin and pass. *)
+PROCEDURE MayAsk(s: Session): BOOLEAN;
+VAR i: INTEGER; name, value: STRING; good: BOOLEAN;
+BEGIN
+  good := TRUE;
+  IF (LEN(s.setup.origins) > 0) & (s.request.method # "GET") & (s.request.method # "HEAD") & (s.request.method # "OPTIONS") THEN
+    WHILE good & M.Get(s.request.headers, i, name, value) DO
+      INC(i);
+      IF Text.EqualFoldASCII(name, "Origin") THEN good := M.IsOriginAmong(value, s.setup.origins) OR M.IsAmong("self", s.setup.origins) & M.IsOriginAmong(value, "http://" + s.request.host) END
+    END
+  END
+RETURN good
+END MayAsk;
+
+(* The head of a request is here. *)
+PROCEDURE Head(VAR s: Session);
+VAR code: INTEGER; expect: STRING;
+BEGIN
+  code := M.FromParser(s.parser, s.request);
+  IF code = Ok THEN
+    s.toHead := s.request.method = "HEAD";
+    IF (LEN(s.setup.hosts) > 0) & ~M.IsAmong(s.request.host, s.setup.hosts) THEN code := 421
+    ELSIF ~MayAsk(s) THEN code := 403
+    ELSIF ~HTTP.IsOld(s.parser) & M.Find(s.request.headers, "Expect", expect) THEN
+      IF ~Text.EqualFoldASCII(expect, "100-continue") THEN code := 417 ELSIF ~HTTP.Complete(s.parser) THEN s.interim := "HTTP/1.1 100 Continue\r\n\r\n" END
+    END
+  END;
+  IF code = Ok THEN s.hasRequest := TRUE ELSE Turn(s, code) END
+END Head;
+
+(** Hand in count bytes that have arrived, from data[start] on. used says how many of them it took, and body which of them
+    belong to the body of the request. Call it again for the rest until used is count, or until used is 0: then the rest
+    belongs to the next request, and has to wait until this one is answered. start and count must fit data. *)
+PROCEDURE Feed*(VAR s: Session; data: ARRAY OF BYTE; start, count: INTEGER; VAR used: INTEGER; VAR body: Bytes.Range);
+VAR event: INTEGER;
+BEGIN
+  ASSERT(Bytes.ValidRange(LEN(data), start, count)); used := 0; body.start := start; body.count := 0;
+  IF count > 0 THEN
+    IF s.over OR ~s.isOpen OR s.replied & s.closing THEN used := count
+    ELSIF ~s.replied & ~HTTP.Complete(s.parser) THEN
+      s.begun := TRUE; event := HTTP.Feed(s.parser, data, start, count, used, body);
+      IF event = HTTP.Headers THEN Head(s)
+      ELSIF (event = HTTP.Malformed) OR (event = HTTP.TooLarge) OR (event = HTTP.Unsupported) THEN body.count := 0; Turn(s, HTTP.RefusalCode(s.parser)); used := count
+      END
+    END
+  END
+END Feed;
+
+(** Answer with this code and nothing else, whether the request is complete or not, and take no more of them: 408 when the
+    time for it is over, 503 when nobody has an answer. Does nothing after a Reply or a Start. *)
+PROCEDURE Refuse*(VAR s: Session; code: INTEGER);
+BEGIN IF s.isOpen & ~s.over & ~s.replied THEN Turn(s, code) END
+END Refuse;
+
+(** Say that the client will send nothing more. It may still wait for an answer. *)
+PROCEDURE Ended*(VAR s: Session);
+BEGIN
+  IF ~s.over THEN
+    IF ~s.begun THEN Finish(s, Closed) ELSIF ~s.replied & ~HTTP.Complete(s.parser) THEN Finish(s, Lost) ELSE s.closing := TRUE END
+  END
+END Ended;
+
+(** Say that the connection is of no more use. reason is TimedOut or Lost, and Failure gives it back. *)
+PROCEDURE Stop*(VAR s: Session; reason: INTEGER);
+BEGIN Finish(s, reason)
+END Stop;
+
+(** Take no more requests after the one that is going on. Without one the connection is over at once. *)
+PROCEDURE CloseSoon*(VAR s: Session);
+BEGIN IF ~s.begun THEN Finish(s, Closed) ELSE s.closing := TRUE END
+END CloseSoon;
+
+(* ---- What there is ---- *)
+
+(** The next bytes to send, as many as data has room for, and their number in count. The same come again until Sent says that
+    they are gone. *)
+PROCEDURE Output*(s: Session; VAR data: ARRAY OF BYTE; VAR count: INTEGER);
+VAR ignored: INTEGER; part: Bytes.Range;
+BEGIN
+  count := 0;
+  IF Step(s) = Sending THEN
+    IF s.interimAt < LEN(s.interim) THEN WHILE (count < LEN(data)) & (s.interimAt + count < LEN(s.interim)) DO data[count] := ORD(s.interim[s.interimAt + count]); INC(count) END
+    ELSE
+      (* The body follows its head at once, so a short answer goes out in one piece. *)
+      ignored := HTTP.Peek(s.writer, data, 0, LEN(data), count);
+      part.start := s.contentAt; part.count := LEN(s.content) - s.contentAt; IF part.count > LEN(data) - count THEN part.count := LEN(data) - count END;
+      IF part.count > 0 THEN ASSERT(Managed.CopyFrom(s.content, part, data, count)); INC(count, part.count) END
+    END
+  END
+END Output;
+
+(** For a long body there is a way with less copying than Output: get the whole body that Reply was given in data at once, and send
+    the count bytes from data[start] on. Say with Sent how many are gone. FALSE if there is none, if it is longer than data, or if
+    other bytes come first, which Output gives. *)
+PROCEDURE Rest*(s: Session; VAR data: ARRAY OF BYTE; VAR start, count: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := (Step(s) = Sending) & (s.interimAt = LEN(s.interim)) & (HTTP.Pending(s.writer) = 0) & (LEN(s.content) <= LEN(data));
+  IF ok THEN data := s.content; start := s.contentAt; count := LEN(s.content) - start END
+RETURN ok
+END Rest;
+
+(** Say that the connection has taken the first count bytes of Output, or of Rest. count must not be larger than what it gave. *)
+PROCEDURE Sent*(VAR s: Session; count: INTEGER);
+VAR first: INTEGER;
+BEGIN
+  IF Step(s) # Sending THEN ASSERT(count = 0)
+  ELSIF s.interimAt < LEN(s.interim) THEN ASSERT((count >= 0) & (count <= LEN(s.interim) - s.interimAt)); INC(s.interimAt, count)
+  ELSE
+    first := HTTP.Pending(s.writer); IF first > count THEN first := count END; ASSERT(HTTP.Skip(s.writer, first) = IO.Ok); DEC(count, first);
+    IF count > 0 THEN ASSERT(count <= LEN(s.content) - s.contentAt); ASSERT(HTTP.SkipBody(s.writer, count) = IO.Ok); INC(s.contentAt, count) END;
+    Refill(s)
+  END
+END Sent;
+
+(** The request whose head is here, without its body, which Feed gives. Ok, or InvalidState if there is none, and then request
+    is unchanged. *)
+PROCEDURE GetRequest*(s: Session; VAR request: M.Request): INTEGER;
+VAR status: INTEGER;
+BEGIN IF s.hasRequest THEN request := s.request ELSE status := InvalidState END
+RETURN status
+END GetRequest;
+
+(** Whether the head of a request is here. Step says whether the rest is too. *)
+PROCEDURE HasRequest*(s: Session): BOOLEAN;
+RETURN s.hasRequest
+END HasRequest;
+
+(** Whether no byte of a request has come since the last answer: closing the connection now loses nothing. *)
+PROCEDURE IsIdle*(s: Session): BOOLEAN;
+RETURN ~s.begun & ~s.over & s.isOpen
+END IsIdle;
+
+(** The code of the refusal that ended this connection, 0 if there was none. *)
+PROCEDURE RefusedWith*(s: Session): INTEGER;
+RETURN s.refused
+END RefusedWith;
+
+(** The reason for that code in words, for a log. Text of the client in it is cut and has only visible ASCII. *)
+PROCEDURE WhyRefused*(s: Session): STRING;
+RETURN s.why
+END WhyRefused;
+
+(** Why the connection is over: Ok, Closed, Lost, TimedOut, or InvalidRange after an End that came too early. *)
+PROCEDURE Failure*(s: Session): INTEGER;
+RETURN s.failure
+END Failure;
+END HTTP.ServerProtocol.

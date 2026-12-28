@@ -1,0 +1,137 @@
+MODULE Bodies;
+(* Files, and answers in pieces. Those who do not read are in Slow.ob. *)
+IMPORT V := HTTP.Server, M := HTTP.Message, Files := IO.Files, IO, Console := IO.Console, Kit, Text;
+
+CONST Fine = Kit.Fine; Shut = Kit.Shut; Pieces = "Transfer-Encoding: chunked\r\n";
+
+VAR host, name: STRING; s: V.Server; none: M.Headers;
+
+PROCEDURE Ask(i: INTEGER; line: STRING);
+BEGIN Kit.Say(i, line + "\r\n" + host + "\r\n"); ASSERT(Kit.Await() = Kit.Before(line, " HTTP/") + " ")
+END Ask;
+
+PROCEDURE Start(code, length: INTEGER): INTEGER;
+RETURN V.Start(s, Kit.request, code, length, none)
+END Start;
+
+PROCEDURE Write(text: STRING): INTEGER;
+RETURN V.WriteAndWait(s, Kit.request, Kit.Encode(text))
+END Write;
+
+PROCEDURE End(): INTEGER;
+RETURN V.End(s, Kit.request)
+END End;
+
+PROCEDURE Put(text: STRING);
+VAR report: Files.Report;
+BEGIN ASSERT(Files.WriteText(name, text, report) = IO.Ok)
+END Put;
+
+PROCEDURE File;
+VAR big: STRING; why: INTEGER; r: V.Request; file: Files.File;
+BEGIN
+  name := "http-server-" + Kit.PortText() + ".tmp"; Kit.Dial(0);
+  Put("a file"); Ask(0, "GET /a HTTP/1.1"); ASSERT(V.ReplyFile(s, Kit.request, name, "text/plain") = V.Ok); ASSERT(Kit.Hears(0, Fine + "Content-Type: text/plain\r\nContent-Length: 6\r\n\r\na file")); ASSERT(V.ReplyFile(s, Kit.request, name, "") = V.InvalidState);
+  Ask(0, "HEAD /a HTTP/1.1"); ASSERT(V.ReplyFile(s, Kit.request, name, "") = V.Ok); ASSERT(Kit.Hears(0, Fine + "Content-Length: 6\r\n\r\n")); Kit.Rest(10); ASSERT(Kit.IsQuiet(0));
+  (* None, and the program says so in its own way. *)
+  Ask(0, "GET /b HTTP/1.1"); ASSERT(V.ReplyFile(s, Kit.request, "no-such-folder/x", "") = V.NoFile); ASSERT(V.ReplyFile(s, Kit.request, ".", "") = V.NoFile); ASSERT(V.ReplyFile(s, Kit.request, "", "") = V.NoFile); ASSERT(V.ReplyFile(s, Kit.request, name, "a\r\nX: b") = V.InvalidHeader); Kit.Rest(10); ASSERT(Kit.IsQuiet(0)); Kit.Reply("none"); ASSERT(Kit.Hears(0, Fine + "Content-Length: 4\r\n\r\nnone"));
+  Put(""); Ask(0, "GET /empty HTTP/1.1"); ASSERT(V.ReplyFile(s, Kit.request, name, "") = V.Ok); ASSERT(Kit.Hears(0, Fine + "Content-Length: 0\r\n\r\n"));
+  (* A long one that is taken slowly holds up nobody. *)
+  big := Kit.Many("0123456789abcdef", 175000); Put(big); Ask(0, "GET /big HTTP/1.1"); ASSERT(V.ReplyFile(s, Kit.request, name, "") = V.Ok); Kit.Rest(50); Kit.Dial(1); Ask(1, "GET /quick HTTP/1.1"); Kit.Reply("quick"); ASSERT(Kit.Hears(1, Fine + "Content-Length: 5\r\n\r\nquick")); Kit.Hang(1); ASSERT(Kit.Hears(0, Fine + "Content-Length: 2800000\r\n\r\n" + big));
+  Ask(0, "GET /big HTTP/1.0"); ASSERT(V.ReplyFile(s, Kit.request, name, "") = V.Ok); ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = Fine + "Content-Length: 2800000\r\n" + Shut + "\r\n" + big);
+  (* It becomes shorter on the way: the end of the connection says that this was not all. *)
+  Kit.Dial(0); Ask(0, "GET /big HTTP/1.1"); ASSERT(V.ReplyFile(s, Kit.request, name, "") = V.Ok); r := Kit.request; ASSERT(Files.OpenTruncate(file, name) = IO.Ok); ASSERT(Files.Close(file) = IO.Ok); ASSERT(Kit.Ends(0)); ASSERT(LEN(Kit.Taken(0)) < 2800000); ASSERT(V.Reply(s, r, 200, "", Kit.Encode("a")) # V.Ok);
+  (* The client is gone in the middle of it. *)
+  Put(big); Kit.Dial(0); Ask(0, "GET /big HTTP/1.1"); ASSERT(V.ReplyFile(s, Kit.request, name, "") = V.Ok); Kit.Hang(0); Kit.Rest(50); ASSERT(Files.Remove(name, why) = IO.Ok)
+END File;
+
+PROCEDURE Stream;
+VAR r: V.Request; long: STRING; due: INTEGER;
+BEGIN
+  Kit.Dial(0); Ask(0, "GET /a HTTP/1.1"); ASSERT(Write("a") = V.InvalidState); ASSERT(Start(200, 5) = V.Ok); ASSERT(Start(200, 5) = V.InvalidState); ASSERT(Write("") = V.Ok); ASSERT(Write("hel") = V.Ok); ASSERT(Write("lo!") = V.InvalidRange); ASSERT(Kit.Hears(0, Fine + "Content-Length: 5\r\n\r\nhel")); ASSERT(Write("lo") = V.Ok); ASSERT(End() = V.Ok); ASSERT(End() = V.InvalidState); ASSERT(Write("a") = V.InvalidState); ASSERT(Kit.Hears(0, "lo"));
+  Ask(0, "GET /a HTTP/1.1"); ASSERT(Start(200, V.Unknown) = V.Ok); ASSERT(Write("hello") = V.Ok); ASSERT(Write("") = V.Ok); ASSERT(Kit.Hears(0, Fine + Pieces + "\r\n5\r\nhello\r\n")); ASSERT(Write("x") = V.Ok); ASSERT(End() = V.Ok); ASSERT(Kit.Hears(0, "1\r\nx\r\n0\r\n\r\n"));
+  Ask(0, "HEAD /a HTTP/1.1"); ASSERT(Start(200, 5) = V.Ok); ASSERT(Write("hello") = V.Ok); ASSERT(End() = V.Ok); ASSERT(Kit.Hears(0, Fine + "Content-Length: 5\r\n\r\n")); Ask(0, "HEAD /a HTTP/1.1"); ASSERT(Start(200, 5) = V.Ok); ASSERT(End() = V.Ok); ASSERT(Kit.Hears(0, Fine + "Content-Length: 5\r\n\r\n"));
+  (* Less than announced. *)
+  Ask(0, "GET /a HTTP/1.1"); ASSERT(Start(200, 5) = V.Ok); ASSERT(Write("hel") = V.Ok); ASSERT(End() = V.InvalidRange); ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = Fine + "Content-Length: 5\r\n\r\nhel");
+  (* HTTP/1.0 knows no chunks. *)
+  Kit.Dial(0); Kit.Say(0, "GET /a HTTP/1.0\r\n" + host + "Connection: keep-alive\r\n\r\n"); ASSERT(Kit.Await() = "GET /a "); ASSERT(Start(200, V.Unknown) = V.Ok); ASSERT(Write("hello") = V.Ok); ASSERT(Write("!") = V.Ok); ASSERT(End() = V.Ok); ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = Fine + Shut + "\r\nhello!");
+  (* The client is gone, and Write says so rather than wait. *)
+  Kit.Dial(0); Ask(0, "GET /a HTTP/1.1"); ASSERT(Start(200, V.Unknown) = V.Ok); Kit.Hang(0); long := Kit.Many("a", 500000); Kit.Begin; due := V.Ok; WHILE (due = V.Ok) & (Kit.Took() < 60000) DO due := Write(long) END; ASSERT(due = V.Lost); ASSERT(End() = V.Lost);
+  (* The program forgets to go on. Its time begins again with each Write: two pauses together are longer than answerMillis. *)
+  Kit.Dial(1); Ask(1, "GET /a HTTP/1.1"); ASSERT(Start(200, 5) = V.Ok); ASSERT(Write("he") = V.Ok); Kit.Rest(1200); ASSERT(Write("l") = V.Ok); Kit.Rest(1200); ASSERT(Write("l") = V.Ok); ASSERT(Kit.Ends(1)); ASSERT(Kit.Taken(1) = Fine + "Content-Length: 5\r\n\r\nhell"); ASSERT(Write("o") = V.Lost)
+END Stream;
+
+(* An answer that ends before its end, in each way: the client knows, and the program hears no more of it. *)
+PROCEDURE Early;
+VAR other: V.Request; piece: BYTES; how, at, writes, status: INTEGER; got: STRING;
+
+  PROCEDURE IsOver(status: INTEGER): BOOLEAN;
+  RETURN (status = V.InvalidState) OR (status = V.Lost)
+  END IsOver;
+
+BEGIN
+  piece := Kit.Encode(Kit.Many("b", 1000));
+  (* When its turn is over, Write takes nothing at all of a new piece. That is missing as much as the rest of one. *)
+  FOR how := 0 TO 1 DO
+    Kit.Dial(0); Ask(0, "GET /a HTTP/1.1"); ASSERT(Start(200, V.Unknown) = V.Ok); writes := 0;
+    REPEAT at := 0; INC(writes); ASSERT(V.Write(s, Kit.request, piece, at) = V.Ok) UNTIL (at < LEN(piece)) OR (writes = 1000); ASSERT(at = 0);
+    IF how = 0 THEN ASSERT(End() = V.Unfinished)  (* none of it *) ELSE ASSERT(V.Abort(s, Kit.request) = V.Ok) END;
+    ASSERT(IsOver(End()) & IsOver(V.Abort(s, Kit.request)) & IsOver(V.Write(s, Kit.request, piece, at)) & IsOver(Write("a")) & (at = 0));
+    ASSERT(V.Next(s, 50, other) = V.TimedOut);  (* no HasRoom for what is over *)
+    ASSERT(IsOver(End()) & IsOver(V.Abort(s, Kit.request))); ASSERT(Kit.Ends(0)); got := Kit.Taken(0); ASSERT((LEN(got) > 1000) & (Text.Find(got, "\r\n0\r\n\r\n") < 0));
+    (* The server hears that the client has hung up too. Not later than this: after 2 s it drops such a connection by itself, and that looks the same. *)
+    Kit.Begin; REPEAT Kit.Rest(1); status := End(); ASSERT(IsOver(status)) UNTIL (status = V.Lost) OR (Kit.Took() > 1500);
+    ASSERT(status = V.Lost)  (* it has heard *)
+  END;
+  (* Before the first Write, and for HEAD: the head has left, and then the connection ends. *)
+  Kit.Dial(0); Ask(0, "GET /a HTTP/1.1"); ASSERT(Start(200, 5) = V.Ok); ASSERT(V.Abort(s, Kit.request) = V.Ok); ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = Fine + "Content-Length: 5\r\n\r\n");
+  Kit.Dial(0); Ask(0, "GET /a HTTP/1.1"); ASSERT(Start(200, V.Unknown) = V.Ok); ASSERT(V.Abort(s, Kit.request) = V.Ok); ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = Fine + Pieces + "\r\n");
+  Kit.Dial(0); Ask(0, "HEAD /a HTTP/1.1"); ASSERT(Start(200, 5) = V.Ok); ASSERT(V.Abort(s, Kit.request) = V.Ok); ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = Fine + "Content-Length: 5\r\n\r\n");
+  (* Before Start nothing is lost. *)
+  Kit.Dial(0); Ask(0, "GET /a HTTP/1.1"); ASSERT(V.Abort(s, Kit.request) = V.InvalidState); Kit.Reply("still"); ASSERT(Kit.Hears(0, Fine + "Content-Length: 5\r\n\r\nstill")); ASSERT(V.Abort(s, Kit.request) = V.InvalidState); Kit.Rest(20); ASSERT(Kit.IsQuiet(0)); Kit.Hang(0)
+END Early;
+
+(* macOS is full after about 0.6 MB. Linux lets its buffers grow, by default up to some 4 MB on one side and 6 on the other. *)
+PROCEDURE Limit(): INTEGER;
+VAR file: Files.File; limit: INTEGER;
+BEGIN limit := 1048576; IF Files.OpenRead(file, "/proc/version") = IO.Ok THEN limit := 12582912; ASSERT(Files.Close(file) = IO.Ok) END
+RETURN limit
+END Limit;
+
+(* The system itself takes no more, and later has room again: one client who reads nothing at first. How much that is, the system decides, so this stops
+   at the first time that it is full. *)
+PROCEDURE Full;
+VAR other: V.Request; piece: BYTES; at, sent, got, limit, status: INTEGER; isFull: BOOLEAN; text, tail: STRING;
+
+  (* Without waiting for it: FALSE if there was no room for 100 ms. *)
+  PROCEDURE GoOn(): BOOLEAN;
+  VAR good: BOOLEAN;
+  BEGIN
+    REPEAT status := V.Next(s, 100, other); good := status = V.HasRoom; IF good THEN ASSERT(V.Id(other) = V.Id(Kit.request)); ASSERT(V.Write(s, Kit.request, piece, at) = V.Ok) END UNTIL ~good OR (at = LEN(piece))
+  RETURN good
+  END GoOn;
+
+BEGIN
+  limit := Limit(); piece := Kit.Encode(Kit.Many("z", 65536)); Kit.Dial(0); Ask(0, "GET /a HTTP/1.1"); ASSERT(Start(200, V.Unknown) = V.Ok);
+  REPEAT at := 0; ASSERT(V.Write(s, Kit.request, piece, at) = V.Ok); isFull := (at < LEN(piece)) & ~GoOn(); INC(sent, LEN(piece)) UNTIL isFull OR (sent >= limit);
+  IF ~isFull THEN ASSERT(Console.PrintLine("the system took " + Text.FromInt(sent) + " bytes and is not full") = 0) END;
+  ASSERT(isFull); ASSERT(status = V.TimedOut);  (* the system is full *)
+  Kit.Begin; status := V.TimedOut;
+  WHILE (at < LEN(piece)) & (Kit.Took() < 20000) DO
+    Kit.Listen(0, 65536); text := Kit.Taken(0); INC(got, Text.Count(text, "z")); status := V.Next(s, 0, other);
+    IF status = V.HasRoom THEN ASSERT(V.Write(s, Kit.request, piece, at) = V.Ok) END
+  END;
+  ASSERT(at = LEN(piece));  (* it has room again *)
+  ASSERT(End() = V.Ok);
+  WHILE ~Text.EndsWith(tail, "\r\n0\r\n\r\n") & (Kit.Took() < 20000) DO Kit.Rest(1); Kit.Listen(0, 65536); text := Kit.Taken(0); INC(got, Text.Count(text, "z")); text := tail + text; tail := text; IF LEN(text) > 10 THEN ASSERT(Text.Substr(text, LEN(text) - 10, 10, tail)) END END;
+  ASSERT(got = sent); Kit.Hang(0)  (* all of it *)
+END Full;
+
+PROCEDURE Run*;
+VAR o: V.Options;
+BEGIN
+  V.Defaults(o); o.writeMillis := 500; o.answerMillis := 2000; Kit.Open(o); s := Kit.s; host := "Host: localhost:" + Kit.PortText() + "\r\n"; Stream; Kit.Close;
+  V.Defaults(o); o.writeMillis := 500; Kit.Open(o); s := Kit.s; host := "Host: localhost:" + Kit.PortText() + "\r\n"; Early; Kit.Close;
+  V.Defaults(o); Kit.Open(o); s := Kit.s; host := "Host: localhost:" + Kit.PortText() + "\r\n"; File; Full; Kit.Close
+END Run;
+END Bodies.

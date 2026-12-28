@@ -1,0 +1,191 @@
+(** Internal, and may change in any version: a connection that the client opens, plain or protected with TLS. It is the only place in
+   this package that knows TLS, so that a program which is only a server carries none of it. Whatever is done with a connection
+   has one limit in time. *)
+MODULE HTTP.Internal.Outgoing;
+IMPORT M := HTTP.Message, Stream := TLS.Stream, Session := TLS.Session, Certificates := TLS.Certificates, TCP := Net.TCP,
+  E := Host.Events, S := Net.Status, DNS, Dial := DNS.Dial, IO, Time;
+
+CONST
+  Ok* = M.Ok;
+  Later* = 1;                     (* nothing has arrived, or there is no room to send. Then wait *)
+  Ended* = 2;                     (* the other side will send nothing more *)
+  Lost* = M.Lost;
+  Readable* = Stream.Readable; Both* = Stream.Both;
+  MaxMillis* = Time.MaxWaitMillis;
+  Token = 1;
+
+TYPE
+  (* Whom to trust. The system's file is only read when it is needed, and then once. *)
+  Trust* = RECORD
+    roots*: Certificates.List;
+    withSystem*: BOOLEAN;         (* those of the system too *)
+    all: Certificates.List; isReady: BOOLEAN
+  END;
+
+  (* Why there is no connection. status is one of TLS.Certificates after NotTrusted, and text a sentence, or empty. *)
+  Reason* = RECORD status*: INTEGER; text*: STRING END;
+
+  Connection* = RECORD
+    isOpen*: BOOLEAN;             (* to read *)
+    isLocal*: BOOLEAN;            (* to read: the address it leads to is on this computer *)
+    isSecure*: BOOLEAN;           (* to read: everything goes through TLS, and Ended is the word of the server itself *)
+    stream: Stream.Stream; watched: BOOLEAN; events: E.Handle;
+    due, last: Time.Instant; hasLast: BOOLEAN
+  END;
+
+(* This long from now on, but not longer than SetLongest allows. *)
+PROCEDURE SetTimeAt*(VAR c: Connection; millis: INTEGER; now: Time.Instant);
+VAR delay: Time.Duration;
+BEGIN
+  ASSERT(Time.Milliseconds(millis, delay)); ASSERT(Time.Deadline(now, delay, c.due));
+  IF c.hasLast & Time.Expired(c.due, c.last) THEN c.due := c.last END
+END SetTimeAt;
+
+PROCEDURE SetTime*(VAR c: Connection; millis: INTEGER);
+VAR clock: Time.Clock; now: Time.Instant;
+BEGIN Time.Now(clock, now); SetTimeAt(c, millis, now)
+END SetTime;
+
+(* The end of everything, from now on. A time that no clock can count to is none. *)
+PROCEDURE SetLongest*(VAR c: Connection; millis: INTEGER);
+VAR clock: Time.Clock; now: Time.Instant; delay: Time.Duration;
+BEGIN Time.Now(clock, now); c.hasLast := Time.Milliseconds(millis, delay) & Time.Deadline(now, delay, c.last)
+END SetLongest;
+
+PROCEDURE Left(c: Connection): INTEGER;
+VAR clock: Time.Clock; now: Time.Instant; left: Time.Duration;
+BEGIN Time.Now(clock, now); Time.Remaining(now, c.due, left)
+RETURN Time.WaitMillis(left)
+END Left;
+
+PROCEDURE InTime(c: Connection): BOOLEAN;
+VAR clock: Time.Clock; now: Time.Instant;
+BEGIN Time.Now(clock, now)
+RETURN ~Time.Expired(now, c.due)
+END InTime;
+
+(* The time goes on, or it is over but enough has moved in it, and a new one begins. now is the time for all of this: with a second look at
+   the clock, a server that has moved enough would be given up if the time ran out between the two. *)
+PROCEDURE InTimeAt*(VAR c: Connection; now: Time.Instant; VAR moved: INTEGER; rate, millis: INTEGER): BOOLEAN;
+VAR isLate: BOOLEAN;
+BEGIN
+  isLate := Time.Expired(now, c.due);
+  IF isLate & (moved * 1000 >= rate * millis) THEN moved := 0; SetTimeAt(c, millis, now); isLate := Time.Expired(now, c.due) END   (* LIMITS.md#rate-times-time *)
+RETURN ~isLate
+END InTimeAt;
+
+(* What the system says about closing changes nothing for anyone. A server is told that no more comes, if there is room for the word. *)
+PROCEDURE Close*(VAR c: Connection);
+VAR ignored: INTEGER;
+BEGIN
+  IF c.isOpen THEN
+    c.isOpen := FALSE; IF c.isSecure THEN ignored := Stream.ShutdownWrite(c.stream) END; ignored := Stream.Close(c.stream);
+    IF c.watched THEN c.watched := FALSE; ignored := E.Close(c.events) END
+  END
+END Close;
+
+(* Why a name has no address, from a status of DNS. *)
+PROCEDURE Unknown*(lookup: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF (lookup = DNS.InvalidName) OR (lookup = DNS.NotASCII) THEN status := M.InvalidUrl ELSIF lookup = DNS.InvalidRange THEN status := M.InvalidRange
+  ELSIF lookup = DNS.HostsUnreadable THEN status := M.HostsUnreadable ELSE status := M.NoHost END
+RETURN status
+END Unknown;
+
+(* c must be closed. With localOnly no other computer is asked for anything but the name. *)
+PROCEDURE Connect*(VAR c: Connection; name: STRING; port: INTEGER; nameServers: STRING; localOnly: BOOLEAN): INTEGER;
+VAR options: Dial.Options; report: Dial.Report; status, code: INTEGER; tcp: TCP.Stream;
+BEGIN
+  ASSERT(~c.isOpen); Dial.Defaults(options); options.millis := Left(c); options.loopbackOnly := localOnly; options.lookup.servers := nameServers;
+  IF ~InTime(c) THEN status := M.TimedOut
+  ELSE
+    CASE Dial.Connect(tcp, name, port, options, report) OF
+      Dial.Ok:
+        IF Stream.Plain(c.stream, tcp) # IO.Ok THEN code := TCP.Close(tcp); status := M.NoMemory
+        ELSE
+          c.isOpen := TRUE; c.isLocal := report.loopback; c.isSecure := FALSE; c.watched := S.FromHost(E.Create(c.events)) = IO.Ok;
+          IF ~c.watched OR (Stream.Watch(c.events, c.stream, Both, Token) # IO.Ok) THEN Close(c); status := M.NoConnection END
+        END
+    | Dial.NotAllowed: status := M.NotEncrypted
+    | Dial.TimedOut: status := M.TimedOut
+    | Dial.InvalidRange: status := M.InvalidRange
+    | Dial.NoHost: status := Unknown(report.lookup)
+    ELSE status := M.NoConnection END
+  END
+RETURN status
+END Connect;
+
+(* The list system, if it was found, and roots after it. *)
+PROCEDURE Together*(found: BOOLEAN; system, roots: Certificates.List; VAR all: Certificates.List): INTEGER;
+VAR status, i, errorAt: INTEGER; one: Certificates.Certificate; both: Certificates.List;
+BEGIN
+  IF ~found THEN status := M.NoSystemRoots END; both := system;
+  WHILE (status = Ok) & Certificates.Get(roots, i, one) DO INC(i); IF Certificates.Add(one.der, both, errorAt) # Certificates.Ok THEN status := M.InvalidRange END END;
+  IF status = Ok THEN all := both END
+RETURN status
+END Together;
+
+(* Get the certificates that count. The system's file is read here, the first time in a program. *)
+PROCEDURE Prepare*(VAR trust: Trust; VAR why: Reason): INTEGER;
+VAR status: INTEGER; found: BOOLEAN; system: Certificates.List; report: Stream.RootsReport;
+BEGIN
+  IF ~trust.isReady THEN
+    IF trust.withSystem THEN
+      found := Stream.SystemRoots(system, report) = Session.Ok; status := Together(found, system, trust.roots, trust.all);
+      IF ~found THEN why.text := report.text + " Install or repair it, often with the package ca-certificates. If only those in roots shall count, set trustSystem to FALSE." END
+    ELSE trust.all := trust.roots END;
+    trust.isReady := status = Ok
+  END
+RETURN status
+END Prepare;
+
+(* Protect an open connection. The server has to prove that it is name, the host of the URL, to
+   the certificates that Prepare has got. If this is not Ok, the connection is closed, and nothing
+   of a request has gone out. *)
+PROCEDURE Protect*(VAR c: Connection; name: STRING; trust: Trust; VAR why: Reason): INTEGER;
+VAR options: Stream.Options; status, code, reason: INTEGER;
+BEGIN
+  ASSERT(c.isOpen & trust.isReady);
+  Stream.Defaults(options); options.roots := trust.all; options.protocols := "http/1.1";
+  code := Stream.Secure(c.stream, name, options, 0); IF code = IO.Ok THEN code := Stream.Finish(c.stream) END;
+  WHILE code = IO.WouldBlock DO
+    code := Stream.Await(c.events, c.stream, Both, Token, c.due); IF code = IO.Ok THEN code := Stream.Finish(c.stream) END
+  END;
+  reason := Stream.Reason(c.stream);
+  IF code = IO.Ok THEN c.isSecure := TRUE
+  ELSIF code = Stream.TimedOut THEN status := M.TimedOut
+  ELSE
+    why.text := Stream.Explain(c.stream);
+    IF reason = Session.NotTrusted THEN status := M.NotTrusted; why.status := Stream.Trust(c.stream) ELSIF reason = Session.OldProtocol THEN status := M.OldProtocol
+    ELSIF reason = Session.InvalidHost THEN status := M.InvalidUrl ELSIF reason = Session.NoMemory THEN status := M.NoMemory ELSE status := M.NotSecure END
+  END;
+  IF status # Ok THEN Close(c) END
+RETURN status
+END Protect;
+
+(* Ok with count bytes, Later, Ended or Lost. A protected connection that was cut is Lost: only a server that says so has ended. *)
+PROCEDURE Read*(VAR c: Connection; VAR data: ARRAY OF BYTE; VAR count: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := Stream.ReadSome(c.stream, data, 0, LEN(data), count);
+  IF code = IO.WouldBlock THEN code := Later ELSIF code = IO.End THEN code := Ended ELSIF code # IO.Ok THEN code := Lost ELSE code := Ok END
+RETURN code
+END Read;
+
+(* sent of count bytes are taken, also if this is Later or Lost. *)
+PROCEDURE Write*(VAR c: Connection; data: ARRAY OF BYTE; count: INTEGER; VAR sent: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := Stream.WriteSome(c.stream, data, 0, count, sent);
+  IF code = IO.WouldBlock THEN code := Later ELSIF code # IO.Ok THEN code := Lost ELSE code := Ok END
+RETURN code
+END Write;
+
+(* Until it is worth trying again, or the time is over. FALSE if the system cannot wait. Read must have said Later before this. *)
+PROCEDURE Await*(VAR c: Connection; interest: INTEGER): BOOLEAN;
+VAR code: INTEGER;
+BEGIN code := Stream.Await(c.events, c.stream, interest, Token, c.due)
+RETURN (code = IO.Ok) OR (code = Stream.TimedOut)
+END Await;
+END HTTP.Internal.Outgoing.

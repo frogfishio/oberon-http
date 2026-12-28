@@ -1,0 +1,266 @@
+MODULE Main;
+IMPORT H := HTTP, T := HTTP.Text, Bytes;
+
+TYPE Wire = ARRAY 66048 OF BYTE;
+
+PROCEDURE Append(VAR wire: ARRAY OF BYTE; VAR used: INTEGER; text: STRING);
+VAR i: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(text) - 1 DO wire[used] := ORD(text[i]); INC(used) END
+END Append;
+
+PROCEDURE Matches(p: H.Parser; part: Bytes.Range; text: STRING);
+VAR dst: ARRAY 32 OF BYTE; i: INTEGER;
+BEGIN
+  dst[0] := 77; dst[LEN(text) + 1] := 88;
+  ASSERT(part.count = LEN(text)); ASSERT(H.Copy(p, part, dst, 1));
+  FOR i := 0 TO LEN(text) - 1 DO ASSERT(dst[1 + i] = ORD(text[i])) END;
+  ASSERT((dst[0] = 77) & (dst[LEN(text) + 1] = 88))
+END Matches;
+
+PROCEDURE Metadata(p: H.Parser; chunked: BOOLEAN);
+VAR name, value: Bytes.Range; dst: ARRAY 2 OF BYTE;
+BEGIN
+  ASSERT(H.Method(p, value)); Matches(p, value, "POST");
+  ASSERT(H.Target(p, value)); Matches(p, value, "/a?q=1");
+  ASSERT(H.HeaderCount(p) = 4); ASSERT(H.KeepAlive(p));
+  ASSERT(H.HeaderAt(p, 1, name, value)); Matches(p, name, "X-Tag"); Matches(p, value, "first");
+  ASSERT(~H.HeaderAt(p, -1, name, value)); ASSERT(~H.HeaderAt(p, 4, name, value));
+  ASSERT(T.Header(p, "x-TAG", 0, value)); Matches(p, value, "first");
+  ASSERT(T.Header(p, "X-tag", 1, value)); Matches(p, value, "second");
+  dst[0] := 99; ASSERT(~H.Copy(p, value, dst, 0)); ASSERT(dst[0] = 99);
+  ASSERT(~T.Header(p, "x-tag", 2, value)); ASSERT(~T.Header(p, "x-tag", -1, value));
+  ASSERT(~T.Header(p, "x-end", 0, value));
+  ASSERT(H.Chunked(p) = chunked);
+  IF chunked THEN ASSERT(H.ContentLength(p) = (-1)) ELSE ASSERT(H.ContentLength(p) = 5) END
+END Metadata;
+
+(* Offer every two-fragment split, plus one byte per call. Every new offer
+   overwrites the previous scratch bytes and includes an unused prefix. *)
+PROCEDURE Replay(chunked: BOOLEAN);
+VAR p: H.Parser; body, field: Bytes.Range; wire, scratch: ARRAY 512 OF BYTE;
+    expected: ARRAY 5 OF BYTE;
+    used, head, stop, split, pos, limit, n, code, decoded, headers, i: INTEGER;
+BEGIN
+  Append(wire, used, "POST /a?q=1 HTTP/1.1\r\nHost: example.org\r\nX-Tag:\tfirst \t\r\nx-tag: second\r\n");
+  IF chunked THEN Append(wire, used, "Transfer-Encoding: ChUnKeD\r\n\r\n")
+  ELSE Append(wire, used, "Content-Length: 5\r\n\r\n")
+  END;
+  head := used;
+  IF chunked THEN Append(wire, used, "2;id=abc;v=\"a;\\\"b\"\r\n") END;
+  Append(wire, used, "A\0");
+  IF chunked THEN Append(wire, used, "\r\n3\r\n") END;
+  Append(wire, used, "ÿBC");
+  IF chunked THEN Append(wire, used, "\r\n0;done=yes\r\nX-End: trailer\r\n\r\n") END;
+  stop := used;
+  Append(wire, used, "GET /next HTTP/1.1\r\nHost: test\r\nConnection: keep-alive, Close\r\n\r\n");
+  expected[0] := 65; expected[1] := 0; expected[2] := 255; expected[3] := 66; expected[4] := 67;
+  FOR split := 0 TO stop DO
+    ASSERT(H.Reset(p, 5)); ASSERT(~H.Method(p, field));
+    headers := 0; pos := 0; decoded := 0;
+    REPEAT
+      IF split = 0 THEN limit := pos + 1
+      ELSIF pos < split THEN limit := split
+      ELSE limit := used
+      END;
+      FOR i := 0 TO limit - pos - 1 DO scratch[i + 3] := wire[pos + i] END;
+      code := H.Feed(p, scratch, 3, limit - pos, n, body);
+      ASSERT((n >= 0) & (n <= limit - pos));
+      IF code = H.NeedMore THEN ASSERT(n = limit - pos)
+      ELSIF code = H.Headers THEN
+        INC(headers); ASSERT((headers = 1) & (pos + n = head)); Metadata(p, chunked)
+      ELSIF code = H.Body THEN
+        ASSERT((headers = 1) & (body.count > 0) & (decoded + body.count <= 5));
+        ASSERT((body.start >= 3) & (body.start + body.count <= 3 + n));
+        FOR i := 0 TO body.count - 1 DO
+          ASSERT(scratch[body.start + i] = expected[decoded]); INC(decoded)
+        END
+      ELSE ASSERT(code = H.Done)
+      END;
+      INC(pos, n); ASSERT(pos <= stop); ASSERT((n > 0) OR (code = H.Done))
+    UNTIL code = H.Done;
+    ASSERT((pos = stop) & (decoded = 5) & (headers = 1));
+    FOR i := 0 TO LEN(scratch) - 1 DO scratch[i] := 42 END;
+    Metadata(p, chunked);
+    ASSERT(H.Feed(p, wire, pos, used - pos, n, body) = H.Done); ASSERT(n = 0);
+    ASSERT(H.Finish(p) = H.Done);
+    ASSERT(H.Reset(p, 0)); ASSERT(~T.Header(p, "x-tag", 0, field));
+    ASSERT(H.Feed(p, wire, pos, used - pos, n, body) = H.Headers);
+    ASSERT((pos + n = used) & ~H.KeepAlive(p)); ASSERT(H.Target(p, field)); Matches(p, field, "/next");
+    ASSERT(H.Feed(p, wire, used, 0, n, body) = H.Done); ASSERT(n = 0)
+  END
+END Replay;
+
+(* Consume the complete offered prefix or stop at the first terminal event. *)
+PROCEDURE Drive(VAR p: H.Parser; wire: ARRAY OF BYTE; used: INTEGER): INTEGER;
+VAR pos, n, code: INTEGER; body: Bytes.Range;
+BEGIN
+  REPEAT
+    code := H.Feed(p, wire, pos, used - pos, n, body);
+    ASSERT((n >= 0) & (n <= used - pos)); INC(pos, n);
+    IF (code = H.Headers) OR (code = H.Body) THEN ASSERT(n > 0) END
+  UNTIL (code # H.Headers) & (code # H.Body);
+  IF code = H.NeedMore THEN ASSERT(pos = used) END;
+  RETURN code
+END Drive;
+
+PROCEDURE Reject(text: STRING);
+VAR wire: Wire; p: H.Parser; body: Bytes.Range; used, code, n: INTEGER;
+BEGIN
+  Append(wire, used, text); ASSERT(H.Reset(p, 1024));
+  code := Drive(p, wire, used);
+  ASSERT((code = H.Malformed) OR (code = H.Unsupported) OR (code = H.TooLarge));
+  ASSERT(H.Feed(p, wire, 0, used, n, body) = code); ASSERT(n = 0);
+  ASSERT(H.Finish(p) = code)
+END Reject;
+
+PROCEDURE Attacks;
+VAR head, chunk: STRING;
+BEGIN
+  Reject("GET / HTTP/1.1\nHost: x\n\n");
+  Reject("GET / HTTP/1.1\rXHost: x\r\n\r\n");
+  Reject("G ET / HTTP/1.1\r\nHost: x\r\n\r\n");
+  Reject("GET / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n");
+  Reject("GET * HTTP/1.1\r\nHost: x\r\n\r\n");
+  Reject("GET / HTTP/1.1\r\n\r\n");
+  Reject("GET / HTTP/1.1\r\nHost: \t\r\n\r\n");
+  Reject("GET /bad%XX HTTP/1.1\r\nHost: x\r\n\r\n");
+  Reject("GET /#fragment HTTP/1.1\r\nHost: x\r\n\r\n");
+  Reject("GET / HTTP/1.1\r\nHost: [2001:::1]\r\n\r\n");
+  Reject("GET / HTTP/1.1\r\nHost: 127.0.0.256\r\n\r\n");
+  Reject("GET / HTTP/1.1\r\nHost: good@example.org\r\n\r\n");
+  Reject("GET / HTTP/1.1\r\nHost: x:65536\r\n\r\n");
+  Reject("GET / HTTP/1.1\r\nHost: x..example\r\n\r\n");
+  Reject("CONNECT / HTTP/1.1\r\nHost: x\r\n\r\n");
+  head := "POST / HTTP/1.1\r\nHost: x\r\n";
+  Reject(head + "HOST: x\r\n\r\n");
+  Reject(head + "Content-Length : 0\r\n\r\n");
+  Reject(head + " X: folded\r\n\r\n");
+  Reject(head + "Bad Name: x\r\n\r\n");
+  Reject(head + "X: a\0b\r\n\r\n");
+  Reject(head + "Content-Length: +1\r\n\r\n");
+  Reject(head + "Content-Length: -1\r\n\r\n");
+  Reject(head + "Content-Length: 1, 1\r\n\r\n");
+  Reject(head + "Content-Length: 9223372036854775808\r\n\r\n");
+  Reject(head + "Content-Length: 0\r\ncontent-length: 0\r\n\r\n");
+  Reject(head + "Content-Length: 1\r\nContent-Length: 2\r\n\r\n");
+  Reject(head + "Content-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n");
+  Reject(head + "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n");
+  Reject(head + "Transfer-Encoding: gzip, chunked\r\n\r\n");
+  Reject(head + "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n");
+  Reject(head + "Connection: Content-Length\r\nContent-Length: 0\r\n\r\n");
+  Reject(head + "Connection: close,\r\n\r\n");
+  Reject(head + "Connection: Transfer-Encoding\r\n\r\n");
+  Reject(head + "Transfer-Encoding:\tchunked, chunked\r\n\r\n");
+  Reject(head + "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /hidden HTTP/1.1\r\nHost: x\r\n\r\n");
+  chunk := head + "Transfer-Encoding: chunked\r\n\r\n";
+  Reject(chunk + "FFFFFFFFFFFFFFFFFFFFFFFFFFFF\r\n");
+  Reject(chunk + "0\r\nHost: sneaky\r\n\r\n");
+  Reject(chunk + "0\r\nConnection: close\r\n\r\n");
+  Reject(chunk + "G\r\n"); Reject(chunk + "+1\r\n"); Reject(chunk + "1;\r\n");
+  Reject(chunk + "1;x=\"missing\r\n"); Reject(chunk + "0;bad=\r\n\r\n");
+  Reject(chunk + "1\r\nA!\n"); Reject(chunk + "1\r\nA\rX");
+  Reject(chunk + "0\r\nContent-Length: 1\r\n\r\n");
+  Reject(chunk + "0\r\nTransfer-Encoding: chunked\r\n\r\n");
+  Reject(chunk + "0\r\n folded\r\n\r\n")
+END Attacks;
+
+PROCEDURE CutEOF(text: STRING);
+VAR p: H.Parser; wire: Wire; used, i, code: INTEGER;
+BEGIN
+  Append(wire, used, text);
+  FOR i := 1 TO used - 1 DO
+    ASSERT(H.Reset(p, 5)); code := Drive(p, wire, i); ASSERT(code = H.NeedMore);
+    ASSERT(H.Finish(p) = H.Truncated); ASSERT(H.Finish(p) = H.Truncated)
+  END;
+  ASSERT(H.Reset(p, 5)); ASSERT(Drive(p, wire, used) = H.Done); ASSERT(H.Finish(p) = H.Done)
+END CutEOF;
+
+PROCEDURE Boundaries;
+VAR name, value: Bytes.Range; p: H.Parser; wire: Wire; part: Bytes.Range; n, used, i, last, count: INTEGER;
+BEGIN
+  ASSERT(H.Reset(p, 0)); ASSERT(H.Finish(p) = H.End);
+  CutEOF("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello");
+  CutEOF("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nY: x\r\n\r\n");
+  Append(wire, used, "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n");
+  ASSERT(H.Reset(p, 0)); ASSERT(~H.Reset(p, -1));
+  ASSERT(H.Feed(p, wire, -1, 1, n, part) = H.InvalidRange); ASSERT(n = 0);
+  ASSERT(H.Feed(p, wire, 1, 9223372036854775807, n, part) = H.InvalidRange); ASSERT(n = 0);
+  ASSERT(Drive(p, wire, used) = H.Done);
+  used := 0; Append(wire, used, "GET / HTTP/1.1\r\nHost: x\r\n");
+  (* As many of the shortest fields as fit, and each is found again. *)
+  last := used; count := 1; WHILE used + 6 <= H.DefaultHead DO Append(wire, used, "Y:\r\n"); wire[used - 4] := 65 + count MOD 26; INC(count) END;
+  Append(wire, used, "\r\n"); ASSERT(count = (H.DefaultHead - last - 2) DIV 4 + 1);
+  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.Done);
+  ASSERT(H.HeaderCount(p) = count); ASSERT(~H.HeaderAt(p, count, name, value));
+  FOR i := 1 TO count - 1 DO ASSERT(H.HeaderAt(p, i, name, value)); ASSERT((name.start = last + 4 * (i - 1)) & (name.count = 1) & (value.start = name.start + 2) & (value.count = 0)); ASSERT(wire[name.start] = 65 + i MOD 26) END;
+  DEC(used, 2); Append(wire, used, "Z:\r\n\r\n");
+  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge); ASSERT(H.RefusalCode(p) = 431);
+  used := 0; Append(wire, used, "GET / HTTP/1.1\r\nHost: x\r\n");
+  FOR i := 1 TO 2 DO
+    Append(wire, used, "Y:");
+    WHILE used < i * (H.DefaultHead DIV 2) - 3 DO wire[used] := 97; INC(used) END;
+    Append(wire, used, "\r\n")
+  END;
+  (* End the second field early enough for the final empty line. *)
+  DEC(used, 3); Append(wire, used, "\r\n\r\n"); ASSERT(used = H.DefaultHead);
+  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.Done);
+  DEC(used, 4); Append(wire, used, "x\r\n\r\n");
+  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge);
+  (* One line may fill the head. The limit stays after a reset, and a wrong one changes nothing. *)
+  FOR i := 1 TO 3 DO
+    IF i = 1 THEN last := H.DefaultHead ELSIF i = 2 THEN last := 100; ASSERT(H.LimitHead(p, last)) ELSE last := H.MaxHead; ASSERT(H.LimitHead(p, last)) END;
+    ASSERT(~H.LimitHead(p, 0)); ASSERT(~H.LimitHead(p, H.MaxHead + 1));
+    used := 0; Append(wire, used, "GET /"); WHILE used < last - 20 DO wire[used] := 97; INC(used) END;
+    Append(wire, used, " HTTP/1.1\r\nHost:x\r\n\r\n"); ASSERT(used = last + 1);
+    ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge); ASSERT(H.RefusalCode(p) = 431);
+    used := last - 21; Append(wire, used, " HTTP/1.1\r\nHost:x\r\n\r\n");
+    ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.Done);
+    FOR used := 5 TO last DO wire[used] := 97 END;
+    ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, last + 1) = H.TooLarge); ASSERT(H.RefusalCode(p) = 414)
+  END;
+  ASSERT(H.LimitHead(p, H.DefaultHead));
+  used := 0; Append(wire, used, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\n");
+  ASSERT(H.Reset(p, 5)); ASSERT(Drive(p, wire, used) = H.TooLarge);
+  used := 0; Append(wire, used, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n");
+  Append(wire, used, "3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n");
+  ASSERT(H.Reset(p, 5)); ASSERT(Drive(p, wire, used) = H.TooLarge)
+END Boundaries;
+
+PROCEDURE ChunkLimits;
+VAR wire: Wire; p: H.Parser; head, used, i, j, last: INTEGER;
+BEGIN
+  Append(wire, head, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n");
+  (* What stands beside the sizes counts together, in one line or in many. *)
+  used := head; WHILE used < head + H.DefaultHead DO wire[used] := 48; INC(used) END; Append(wire, used, "\r\n\r\n");
+  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.Done);
+  DEC(used, 4); Append(wire, used, "0"); ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge);
+  used := head; Append(wire, used, "0;x=");
+  WHILE used < head + H.DefaultHead DO wire[used] := 97; INC(used) END;
+  Append(wire, used, "\r\n\r\n");
+  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.Done);
+  DEC(used, 4); Append(wire, used, "a\r\n\r\n"); ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge);
+  used := head; FOR i := 1 TO (H.DefaultHead - 1) DIV 3 DO Append(wire, used, "1;xx\r\na\r\n") END; Append(wire, used, "0\r\n\r\n");
+  ASSERT(H.Reset(p, H.DefaultHead)); ASSERT(Drive(p, wire, used) = H.Done);
+  DEC(used, 5); Append(wire, used, "00\r\n\r\n"); ASSERT(H.Reset(p, H.DefaultHead)); ASSERT(Drive(p, wire, used) = H.TooLarge);
+  Append(wire, head, "0\r\n"); used := head;
+  FOR i := 1 TO H.DefaultHead DIV 4 - 1 DO Append(wire, used, "X:\r\n") END;
+  Append(wire, used, "\r\n");
+  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.Done);
+  DEC(used, 2); Append(wire, used, "Y:\r\n\r\n"); ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge);
+  used := head;
+  FOR i := 1 TO 32 DO
+    last := head + i * (H.DefaultHead DIV 32);
+    IF i = 32 THEN DEC(last, 2) END;
+    Append(wire, used, "X:");
+    FOR j := used TO last - 3 DO wire[j] := 98 END;
+    used := last - 2; Append(wire, used, "\r\n")
+  END;
+  Append(wire, used, "\r\n"); ASSERT(used - head = H.DefaultHead);
+  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.Done);
+  DEC(used, 4); Append(wire, used, "z\r\n\r\n"); ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge)
+END ChunkLimits;
+
+PROCEDURE main*(): INTEGER;
+BEGIN Replay(FALSE); Replay(TRUE); Attacks; Boundaries; ChunkLimits; RETURN 0 END main;
+END Main.

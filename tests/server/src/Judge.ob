@@ -1,0 +1,56 @@
+MODULE Judge;
+(* HTTP.Client in a second process, which is this program started again, against a server that a program would write. curl
+   is another judge, in tests/curl. *)
+IMPORT V := HTTP.Server, C := HTTP.Client, M := HTTP.Message, P := Process.Children, Process, Files := IO.Files, IO, Text, Kit;
+
+VAR host: STRING;
+
+(* ---- The server: it says what it was asked for ---- *)
+
+PROCEDURE Answer(VAR s: V.Server; r: V.Request; VAR going: BOOLEAN);
+VAR h: M.Headers; count, at, i, status: INTEGER; text, value: STRING;
+BEGIN
+  IF r.path = "/echo" THEN ASSERT(M.Find(r.headers, "Content-Type", value) OR (LEN(value) = 0)); ASSERT(M.Add(h, "X-Method", r.method) = M.Ok); IF LEN(value) > 0 THEN ASSERT(M.Add(h, "Content-Type", value) = M.Ok) END; status := V.Send(s, r, 200, h, r.body)
+  ELSIF r.path = "/file" THEN ASSERT(M.Query(r, "name", value)); status := V.ReplyFile(s, r, value, "application/octet-stream")
+  ELSIF r.path = "/pieces" THEN
+    ASSERT(M.Query(r, "count", value)); ASSERT(Text.ParseInt(value, count, at) = 0); status := V.Start(s, r, 200, V.Unknown, h); text := Kit.Many("0123456789", 1000);
+    WHILE (status = V.Ok) & (i < count) DO status := V.WriteAndWait(s, r, Text.Encode(text)); INC(i) END; IF status = V.Ok THEN status := V.End(s, r) END
+  ELSIF r.path = "/there" THEN ASSERT(M.Add(h, "Location", "/echo") = M.Ok); status := V.Send(s, r, 302, h, Text.Encode(""))
+  ELSIF r.path = "/stop" THEN going := FALSE; status := V.Reply(s, r, 200, "", Text.Encode("bye"))
+  ELSE status := V.Reply(s, r, 404, "text/plain", Text.Encode("not here")) END;
+  ASSERT((status = V.Ok) OR (status = V.Lost))
+END Answer;
+
+PROCEDURE Serve*(VAR s: V.Server);
+VAR r: V.Request; status: INTEGER; going: BOOLEAN;
+BEGIN going := TRUE; WHILE going DO status := V.Next(s, 60000, r); ASSERT(status = V.Ok); Answer(s, r, going) END; ASSERT(V.Close(s, 5000) = V.Ok)
+END Serve;
+
+(* ---- The client, in the other process ---- *)
+
+PROCEDURE Ask(VAR c: C.Client; method, path, body: STRING; VAR answer: C.Answer): STRING;
+VAR request: C.Request; text: STRING; at: INTEGER;
+BEGIN
+  request.method := method; request.url := host + path; request.body := Text.Encode(body); IF LEN(body) > 0 THEN ASSERT(M.Add(request.headers, "Content-Type", "text/x-tide") = M.Ok) END;
+  ASSERT(C.Send(c, request, answer) = C.Ok); ASSERT(~answer.sentTwice & ~answer.mayBeCut); ASSERT(Text.Decode(answer.body, text, at) = 0)
+RETURN Text.FromInt(answer.code) + " " + text
+END Ask;
+
+PROCEDURE Work*(port: INTEGER);
+VAR c: C.Client; o: C.Options; a: C.Answer; name, value, big: STRING; i, why: INTEGER; report: Files.Report;
+BEGIN
+  host := "http://localhost:" + Text.FromInt(port); C.Defaults(o); ASSERT(C.Open(c, o) = C.Ok); name := "http-judge-" + Text.FromInt(port) + ".tmp"; big := Kit.Many("tide ", 100000);
+  FOR i := 1 TO 200 DO ASSERT(Ask(c, "POST", "/echo", "hello " + Text.FromInt(i), a) = "200 hello " + Text.FromInt(i)); ASSERT(M.Find(a.headers, "x-method", value) & (value = "POST")); ASSERT(M.Find(a.headers, "Content-Type", value) & (value = "text/x-tide")); ASSERT(M.Find(a.headers, "Date", value)) END;
+  ASSERT(Ask(c, "PUT", "/echo", big, a) = "200 " + big); ASSERT(Ask(c, "GET", "/none", "", a) = "404 not here"); ASSERT(Ask(c, "HEAD", "/none", "", a) = "404 "); ASSERT(Ask(c, "GET", "/there", "", a) = "200 "); ASSERT((a.redirects = 1) & Text.EndsWith(a.url, "/echo"));
+  ASSERT(Ask(c, "GET", "/pieces?count=0", "", a) = "200 "); ASSERT(Ask(c, "GET", "/pieces?count=100", "", a) = "200 " + Kit.Many("0123456789", 100000)); ASSERT(Ask(c, "HEAD", "/pieces?count=3", "", a) = "200 ");
+  ASSERT(Files.WriteText(name, big, report) = IO.Ok); ASSERT(Ask(c, "GET", "/file?name=" + name, "", a) = "200 " + big); ASSERT(C.Save(c, host + "/file?name=" + name, name + "2", a) = C.Ok); ASSERT(a.saved = 500000); ASSERT(Files.ReadText(name + "2", 1000000, value, report) = IO.Ok); ASSERT(value = big);
+  ASSERT(Files.Remove(name, why) = IO.Ok); ASSERT(Files.Remove(name + "2", why) = IO.Ok); ASSERT(Ask(c, "POST", "/stop", "", a) = "200 bye"); C.Close(c)
+END Work;
+
+PROCEDURE Run*;
+VAR s: V.Server; o: V.Options; child: P.Child; outcome: P.Outcome; name: STRING; args: ARRAY 1 OF STRING;
+BEGIN
+  V.Defaults(o); ASSERT(V.Open(s, 0, o) = V.Ok); ASSERT(Process.ProgramName(name) = Process.Ok); args[0] := Text.FromInt(V.Port(s)); ASSERT(P.Start(child, name, args, 1) = P.Ok);
+  Serve(s); ASSERT(P.Wait(child, 60000, outcome) = P.Ok); ASSERT(P.Succeeded(outcome))
+END Run;
+END Judge.

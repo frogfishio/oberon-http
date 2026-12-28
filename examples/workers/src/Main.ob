@@ -1,0 +1,84 @@
+(* A server that stays quick while it works on something long.
+
+     curl http://localhost:8080/primes?below=3000000    takes a while
+     curl http://localhost:8080/                        answers at once, also meanwhile
+     curl -X POST http://localhost:8080/stop            ends the program
+
+   One loop serves everybody, so the long work goes to other processes, which @oberon/workers starts as copies of this
+   program. The request is kept until its result is there, and only then gets its reply. *)
+MODULE Main;
+IMPORT Server := HTTP.Server, Message := HTTP.Message, Pool := Workers, Text, Console := IO.Console;
+
+CONST Port = 8080; Workers = 4; Most = 32;
+
+VAR
+  server: Server.Server; pool: Pool.Pool;
+  waiting: ARRAY Most OF RECORD job: INTEGER; request: Server.Request; isUsed: BOOLEAN END;
+
+(* ---- In a worker ---- *)
+
+PROCEDURE CountPrimes(job: BYTES; VAR answer: BYTES): INTEGER;
+VAR text: STRING; below, at, n, d, count: INTEGER;
+BEGIN
+  ASSERT(Text.Decode(job, text, at) = 0); ASSERT(Text.ParseInt(text, below, at) = 0);
+  FOR n := 2 TO below - 1 DO d := 2; WHILE (d * d <= n) & (n MOD d # 0) DO INC(d) END; IF d * d > n THEN INC(count) END END;
+  answer := Text.Encode(Text.FromInt(count) + " primes below " + text + "\n")
+RETURN Pool.Ok
+END CountPrimes;
+
+(* ---- In the server ---- *)
+
+(* What this gives does not matter here: if the client is gone, nobody misses the answer. *)
+PROCEDURE Reply(request: Server.Request; code: INTEGER; body: BYTES);
+VAR status: INTEGER;
+BEGIN status := Server.Reply(server, request, code, "text/plain; charset=utf-8", body)
+END Reply;
+
+(* Hand the work over and keep the request. *)
+PROCEDURE Primes(request: Server.Request);
+VAR text: STRING; below, at, place, job: INTEGER;
+BEGIN
+  WHILE (place < Most) & waiting[place].isUsed DO INC(place) END;
+  IF ~Message.Query(request, "below", text) OR (Text.ParseInt(text, below, at) # 0) OR (below < 0) OR (below > 10000000) THEN Reply(request, 400, BYTES("below is a number up to 10000000\n"::bytes))
+  ELSIF (place = Most) OR (Pool.Submit(pool, Text.Encode(Text.FromInt(below)), job) # Pool.Ok) THEN Reply(request, 503, BYTES("busy, try again\n"::bytes))
+  ELSE waiting[place].job := job; waiting[place].request := request; waiting[place].isUsed := TRUE END
+END Primes;
+
+(* Reply to those whose work is done. *)
+PROCEDURE Deliver;
+VAR result: Pool.Result; i: INTEGER;
+BEGIN
+  WHILE Pool.Take(pool, Pool.AsFinished, 0, result) = Pool.Ok DO
+    i := 0; WHILE ~waiting[i].isUsed OR (waiting[i].job # result.job) DO INC(i) END; waiting[i].isUsed := FALSE;
+    IF result.status = Pool.Ok THEN Reply(waiting[i].request, 200, result.answer) ELSE Reply(waiting[i].request, 500, BYTES("the work failed\n"::bytes)) END
+  END
+END Deliver;
+
+PROCEDURE Run(): INTEGER;
+VAR options: Server.Options; request: Server.Request; status: INTEGER; going: BOOLEAN;
+BEGIN
+  Server.Defaults(options); status := Server.Open(server, Port, options);
+  IF (status = Server.Ok) & (Pool.Open(pool, Workers) = Pool.Ok) THEN
+    ASSERT(Console.PrintLine("http://localhost:" + Text.FromInt(Port) + "/primes?below=3000000") = 0); going := TRUE;
+    WHILE going DO
+      (* Not longer than this, because the pool moves only when it is called too. *)
+      IF Server.Next(server, 20, request) = Server.Ok THEN
+        IF request.path = "/" THEN Reply(request, 200, BYTES("hello\n"::bytes))
+        ELSIF request.path = "/primes" THEN Primes(request)
+        ELSIF (request.path = "/stop") & (request.method = "POST") THEN Reply(request, 200, BYTES("bye\n"::bytes)); going := FALSE
+        ELSE Reply(request, 404, BYTES("not here\n"::bytes)) END
+      END;
+      Deliver
+    END;
+    status := Server.Close(server, 2000); IF Pool.Close(pool) # Pool.Ok THEN status := Server.InvalidState END
+  END;
+  IF status # Server.Ok THEN ASSERT(Console.PrintLine(Server.Describe(status)) = 0) END
+RETURN status
+END Run;
+
+PROCEDURE main(): INTEGER;
+VAR status: INTEGER;
+BEGIN IF ~Pool.Serve(CountPrimes) THEN status := Run() END
+RETURN status
+END main;
+END Main.

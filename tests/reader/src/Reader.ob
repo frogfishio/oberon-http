@@ -1,0 +1,263 @@
+(* A second reader of HTTP/1.1, written from RFC 9112 for the tests. It has the whole input at once, as text with one
+   character per byte, and cuts it into lines. It shares nothing with the library. Where the RFC leaves a choice, it is
+   as strict as the README says the library is. *)
+MODULE Reader;
+IMPORT IP := Net.IP, Text;
+
+CONST
+  Whole* = 0;         (* a message, of used characters *)
+  Bad* = 1;           (* no message can begin like this *)
+  Short* = 2;         (* the input ends before the message *)
+
+  Letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"; Digits = "0123456789"; HexDigits = "0123456789abcdefABCDEF";
+
+TYPE Message* = RECORD
+  used*, code*: INTEGER;
+  method*, target*: STRING;
+  host*: STRING;                    (* from the target, else from the field *)
+  names*, values*: ARRAY 200 OF STRING; count*: INTEGER;
+  body*: STRING;
+  close*: BOOLEAN;                  (* the connection cannot be used again *)
+  keep: BOOLEAN;                    (* "keep-alive" is there *)
+  toTheEnd*: BOOLEAN                (* the body ends with the input *)
+END;
+
+PROCEDURE Part(text: STRING; from, to: INTEGER): STRING;
+VAR part: STRING;
+BEGIN ASSERT(Text.Substr(text, from, to - from, part))
+RETURN part
+END Part;
+
+PROCEDURE Only(text, allowed: STRING): BOOLEAN;
+VAR i: INTEGER; good: BOOLEAN;
+BEGIN good := TRUE; FOR i := 0 TO LEN(text) - 1 DO good := good & Text.Contains(allowed, STR(text[i])) END
+RETURN good
+END Only;
+
+PROCEDURE IsToken(text: STRING): BOOLEAN;
+RETURN (LEN(text) > 0) & Only(text, Letters + Digits + "!#$%&'*+-.^_`|~")
+END IsToken;
+
+PROCEDURE IsVisible(text: STRING): BOOLEAN;
+VAR i: INTEGER; good: BOOLEAN;
+BEGIN good := TRUE; FOR i := 0 TO LEN(text) - 1 DO good := good & ((text[i] >= " ") & (text[i] # "\u{7F}") OR (text[i] = "\t")) END
+RETURN good
+END IsVisible;
+
+PROCEDURE Strip(text: STRING): STRING;
+VAR from, to: INTEGER;
+BEGIN
+  to := LEN(text);
+  WHILE (from < to) & ((text[from] = " ") OR (text[from] = "\t")) DO INC(from) END; WHILE (to > from) & ((text[to - 1] = " ") OR (text[to - 1] = "\t")) DO DEC(to) END
+RETURN Part(text, from, to)
+END Strip;
+
+(* The next line without CR LF. No other line end may be in it. *)
+PROCEDURE Line(text: STRING; VAR at: INTEGER; VAR line: STRING): INTEGER;
+VAR result, end: INTEGER;
+BEGIN
+  end := Text.FindFrom(text, "\r\n", at);
+  IF end < 0 THEN line := Part(text, at, LEN(text)); result := Short; IF Text.EndsWith(line, "\r") THEN line := Part(line, 0, LEN(line) - 1) END
+  ELSE line := Part(text, at, end); at := end + 2 END;
+  IF Text.Contains(line, "\r") OR Text.Contains(line, "\n") OR Text.Contains(line, "\u{0}") THEN result := Bad END
+RETURN result
+END Line;
+
+(* 3.2.1: path-absolute with a query. RFC 3986, and what browsers send beyond it. *)
+PROCEDURE IsLocal(text: STRING): BOOLEAN;
+VAR i: INTEGER; good: BOOLEAN; path, query: STRING;
+BEGIN
+  IF ~Text.Cut(text, "?", path, query) THEN path := text END;
+  good := Text.StartsWith(path, "/") & Only(path, Letters + Digits + "-._~!$&'()*+,;=:@/%[]|^") & Only(query, Letters + Digits + "-._~!$&'()*+,;=:@/%[]|^?\\`{}");
+  FOR i := 0 TO LEN(text) - 1 DO IF text[i] = "%" THEN good := good & (i + 2 < LEN(text)) & Only(Part(text, i + 1, i + 3), HexDigits) END END
+RETURN good
+END IsLocal;
+
+PROCEDURE IsAddress(text: STRING; family: INTEGER): BOOLEAN;
+VAR a: IP.Address;
+RETURN IP.Parse(text, a) & (IP.Family(a) = family)
+END IsAddress;
+
+PROCEDURE IsHost(text: STRING): BOOLEAN;
+VAR name, port, label: STRING; colon, bracket: INTEGER; good, more: BOOLEAN; scan: Text.Scanner;
+BEGIN
+  good := TRUE; name := text; colon := Text.LastIndex(text, ":"); bracket := Text.LastIndex(text, "]");
+  IF (colon >= 0) & (colon > bracket) THEN name := Part(text, 0, colon); port := Part(text, colon + 1, LEN(text)); good := (LEN(port) > 0) & Only(port, Digits);
+    WHILE Text.StartsWith(port, "0") DO port := Part(port, 1, LEN(port)) END; good := good & ((LEN(port) < 5) OR (LEN(port) = 5) & (Text.Compare(port, "65535") <= 0)) END;
+  IF Text.StartsWith(name, "[") THEN good := good & Text.EndsWith(name, "]") & (LEN(name) > 2); IF good THEN good := ~Text.Contains(name, "%") & IsAddress(Part(name, 1, LEN(name) - 1), IP.IPv6) END
+  ELSE
+    IF Text.EndsWith(name, ".") THEN name := Part(name, 0, LEN(name) - 1) END;
+    good := good & (LEN(name) > 0) & (LEN(name) <= 253) & Only(name, Letters + Digits + "-._");
+    more := good & Text.Fields(name, ".", scan);
+    WHILE more & Text.NextField(scan, label) DO good := good & (LEN(label) > 0) & (LEN(label) <= 63) & ~Text.StartsWith(label, "-") & ~Text.EndsWith(label, "-") END;
+    IF good & Only(name, Digits + ".") & Text.Contains(name, ".") THEN good := IsAddress(name, IP.IPv4) END
+  END
+RETURN good
+END IsHost;
+
+(* 3.2: the origin form, and with a host the absolute form of 3.2.2. *)
+PROCEDURE IsTarget(text: STRING; VAR host: STRING): BOOLEAN;
+VAR scheme, rest, tail: STRING; end, query: INTEGER;
+BEGIN
+  host := ""; tail := text;
+  IF Text.Cut(text, "://", scheme, rest) & (Text.EqualFoldASCII(scheme, "http") OR Text.EqualFoldASCII(scheme, "https")) THEN
+    end := Text.Find(rest, "/"); query := Text.Find(rest, "?"); IF (end < 0) OR (query >= 0) & (query < end) THEN end := query END; IF end < 0 THEN end := LEN(rest) END;
+    host := Part(rest, 0, end); tail := Part(rest, end, LEN(rest)); IF ~Text.StartsWith(tail, "/") THEN tail := "/" + tail END;
+    IF ~IsHost(host) THEN tail := "" END
+  END
+RETURN IsLocal(tail)
+END IsTarget;
+
+(* How often the field is there, and its last value. *)
+PROCEDURE Seek(m: Message; name: STRING; VAR value: STRING): INTEGER;
+VAR i, n: INTEGER;
+BEGIN FOR i := 0 TO m.count - 1 DO IF Text.EqualFoldASCII(m.names[i], name) THEN INC(n); value := m.values[i] END END
+RETURN n
+END Seek;
+
+PROCEDURE Forbidden(name, list: STRING): BOOLEAN;
+RETURN Text.Contains(" " + list + " ", " " + Text.LowerASCII(name) + " ")
+END Forbidden;
+
+(* 7.1.1: *( BWS ";" BWS name [ BWS "=" BWS ( token / quoted-string ) ] ), and no blank at the end. *)
+PROCEDURE IsExtension(text: STRING): BOOLEAN;
+VAR rest, name, value: STRING; i, end: INTEGER; good: BOOLEAN;
+BEGIN
+  rest := text; good := Strip("x" + text) = "x" + text;
+  WHILE good & (LEN(rest) > 0) DO
+    rest := Strip(rest); good := Text.StartsWith(rest, ";");
+    IF good THEN
+      rest := Strip(Part(rest, 1, LEN(rest))); i := 0; WHILE (i < LEN(rest)) & IsToken(STR(rest[i])) DO INC(i) END; good := i > 0; name := Part(rest, i, LEN(rest));
+      IF Text.StartsWith(Strip(name), "=") THEN
+        value := Strip(name); value := Strip(Part(value, 1, LEN(value)));
+        IF Text.StartsWith(value, "\"") THEN
+          i := 1; end := -1;
+          WHILE good & (end < 0) DO IF i >= LEN(value) THEN good := FALSE ELSIF value[i] = "\"" THEN end := i ELSIF value[i] = "\\" THEN INC(i, 2); good := i <= LEN(value) ELSE INC(i) END END;
+          IF good THEN rest := Part(value, end + 1, LEN(value)) END
+        ELSE i := 0; WHILE (i < LEN(value)) & IsToken(STR(value[i])) DO INC(i) END; good := good & (i > 0); rest := Part(value, i, LEN(value)) END
+      ELSE rest := name END
+    END
+  END
+RETURN good & IsVisible(text)
+END IsExtension;
+
+PROCEDURE Chunked(text: STRING; VAR at: INTEGER; VAR body: STRING): INTEGER;
+VAR line: STRING; result, i, size, colon: INTEGER; last: BOOLEAN;
+BEGIN
+  WHILE (result = Whole) & ~last DO
+    result := Line(text, at, line); i := 0; size := 0;
+    IF result = Whole THEN
+      WHILE (i < LEN(line)) & Text.Contains(HexDigits, STR(line[i])) DO IF size < 1000000 THEN size := 16 * size + Text.Find("0123456789abcdef", Text.LowerASCII(STR(line[i]))) END; INC(i) END;
+      last := size = 0;
+      IF (i = 0) OR ~IsExtension(Part(line, i, LEN(line))) THEN result := Bad
+      ELSIF ~last THEN
+        IF at + size + 2 > LEN(text) THEN result := Short; IF (at + size < LEN(text)) & (text[at + size] # "\r") THEN result := Bad END
+        ELSIF Part(text, at + size, at + size + 2) # "\r\n" THEN result := Bad
+        ELSE body := body + Part(text, at, at + size); INC(at, size + 2) END
+      END
+    END
+  END;
+  last := FALSE;
+  WHILE (result = Whole) & ~last DO
+    result := Line(text, at, line); last := LEN(line) = 0;
+    IF (result = Whole) & ~last THEN
+      colon := Text.Find(line, ":");
+      IF (colon <= 0) OR ~IsVisible(line) THEN result := Bad
+      ELSIF ~IsToken(Part(line, 0, colon)) OR Forbidden(Part(line, 0, colon), "host connection content-length transfer-encoding trailer upgrade expect te") THEN result := Bad END
+    END
+  END
+RETURN result
+END Chunked;
+
+PROCEDURE Fields(text: STRING; VAR at: INTEGER; VAR m: Message): INTEGER;
+VAR line: STRING; result, colon: INTEGER; last: BOOLEAN;
+BEGIN
+  WHILE (result = Whole) & ~last DO
+    result := Line(text, at, line); last := LEN(line) = 0;
+    IF (result = Whole) & ~last THEN
+      colon := Text.Find(line, ":");
+      IF (colon <= 0) OR ~IsVisible(line) THEN result := Bad
+      ELSIF ~IsToken(Part(line, 0, colon)) THEN result := Bad
+      ELSE m.names[m.count] := Part(line, 0, colon); m.values[m.count] := Strip(Part(line, colon + 1, LEN(line))); INC(m.count) END
+    END
+  END
+RETURN result
+END Fields;
+
+(* 9.6 and 7.6.1, for each Connection field. *)
+PROCEDURE Connection(VAR m: Message): BOOLEAN;
+VAR i: INTEGER; good: BOOLEAN; scan: Text.Scanner; item: STRING;
+BEGIN
+  good := TRUE;
+  FOR i := 0 TO m.count - 1 DO
+    IF Text.EqualFoldASCII(m.names[i], "connection") & Text.Fields(m.values[i], ",", scan) THEN
+      WHILE Text.NextField(scan, item) DO item := Strip(item); good := good & IsToken(item) & ~Forbidden(item, "host content-length transfer-encoding trailer connection"); m.close := m.close OR Text.EqualFoldASCII(item, "close"); m.keep := m.keep OR Text.EqualFoldASCII(item, "keep-alive") END
+    END
+  END
+RETURN good
+END Connection;
+
+(* 6.3, from the third rule on. *)
+PROCEDURE Body(text: STRING; VAR at: INTEGER; isAnswer: BOOLEAN; VAR m: Message): INTEGER;
+VAR result, size, i, codings, lengths: INTEGER; coding, length: STRING;
+BEGIN
+  codings := Seek(m, "transfer-encoding", coding); lengths := Seek(m, "content-length", length);
+  IF (codings + lengths > 1) OR (codings = 1) & ~Text.EqualFoldASCII(coding, "chunked") OR (lengths = 1) & ((LEN(length) = 0) OR (LEN(length) > 18) OR ~Only(length, Digits)) THEN result := Bad
+  ELSIF codings = 1 THEN result := Chunked(text, at, m.body)
+  ELSIF lengths = 1 THEN
+    FOR i := 0 TO LEN(length) - 1 DO IF size < 1000000 THEN size := 10 * size + ORD(length[i]) - 48 END END;
+    IF at + size > LEN(text) THEN result := Short ELSE m.body := Part(text, at, at + size); INC(at, size) END
+  ELSIF isAnswer THEN m.body := Part(text, at, LEN(text)); at := LEN(text); m.toTheEnd := TRUE; m.close := TRUE END
+RETURN result
+END Body;
+
+PROCEDURE Request*(text: STRING; VAR m: Message): INTEGER;
+VAR line, rest, version, host: STRING; result, at, hosts: INTEGER; fresh: Message; old: BOOLEAN;
+BEGIN
+  result := Line(text, at, line);
+  IF (result = Whole) & (LEN(line) = 0) THEN result := Line(text, at, line) END;    (* 2.2 *)
+  IF result = Whole THEN
+    IF ~(Text.Cut(line, " ", fresh.method, rest) & Text.Cut(rest, " ", fresh.target, version)) THEN result := Bad
+    ELSIF ~IsToken(fresh.method) OR (fresh.method = "CONNECT") OR (version # "HTTP/1.1") & (version # "HTTP/1.0") OR ~(IsTarget(fresh.target, fresh.host) OR (fresh.target = "*") & (fresh.method = "OPTIONS")) THEN result := Bad
+    ELSE old := version = "HTTP/1.0"; result := Fields(text, at, fresh) END
+  END;
+  IF result = Whole THEN
+    hosts := Seek(fresh, "host", host);
+    IF (hosts > 1) OR (hosts = 0) & ~old OR (hosts = 1) & ~IsHost(host) OR ~Connection(fresh) OR old & (Seek(fresh, "transfer-encoding", rest) > 0) THEN result := Bad
+    ELSE fresh.close := fresh.close OR old & ~fresh.keep; IF LEN(fresh.host) = 0 THEN fresh.host := host END; result := Body(text, at, FALSE, fresh) END
+  END;
+  IF result = Whole THEN fresh.used := at; m := fresh END
+RETURN result
+END Request;
+
+(* The final answer to a request, HEAD or another one. *)
+PROCEDURE Answer*(text: STRING; toHead: BOOLEAN; VAR m: Message): INTEGER;
+VAR line, rest: STRING; result, at: INTEGER; fresh, blank: Message; old: BOOLEAN;
+BEGIN
+  REPEAT
+    fresh := blank; result := Line(text, at, line);
+    IF result = Whole THEN
+      old := Text.StartsWith(line, "HTTP/1.0 ");
+      IF ~(old OR Text.StartsWith(line, "HTTP/1.1 ")) OR (LEN(line) < 12) OR ~IsVisible(line) THEN result := Bad
+      ELSIF ~Only(Part(line, 9, 12), Digits) OR (LEN(line) > 12) & (line[12] # " ") THEN result := Bad
+      ELSE
+        fresh.code := 100 * (ORD(line[9]) - 48) + 10 * (ORD(line[10]) - 48) + ORD(line[11]) - 48; fresh.close := old;
+        IF (fresh.code < 100) OR (fresh.code > 599) THEN result := Bad ELSE result := Fields(text, at, fresh) END
+      END
+    END;
+    IF result = Whole THEN
+      IF ~Connection(fresh) OR old & (Seek(fresh, "transfer-encoding", rest) > 0) THEN result := Bad
+      ELSIF fresh.code < 200 THEN
+        IF (fresh.code = 101) OR (Seek(fresh, "transfer-encoding", rest) + Seek(fresh, "content-length", rest) > 0) THEN result := Bad END
+      ELSIF toHead OR (fresh.code = 204) OR (fresh.code = 304) THEN
+        (* The rules for the fields hold, but there is no body. *)
+        IF (Seek(fresh, "transfer-encoding", rest) + Seek(fresh, "content-length", rest) > 1) OR (Seek(fresh, "transfer-encoding", rest) = 1) & ~Text.EqualFoldASCII(rest, "chunked") THEN result := Bad
+        ELSIF (Seek(fresh, "content-length", rest) = 1) & ((LEN(rest) = 0) OR (LEN(rest) > 18) OR ~Only(rest, Digits)) THEN result := Bad
+        ELSIF (fresh.code = 204) & ~toHead THEN rest := "0"; IF (Seek(fresh, "transfer-encoding", line) = 1) OR (Seek(fresh, "content-length", rest) = 1) & ~Only(rest, "0") THEN fresh.close := TRUE END END
+      ELSE result := Body(text, at, TRUE, fresh) END
+    END
+  UNTIL (result # Whole) OR (fresh.code >= 200);
+  IF result = Whole THEN fresh.used := at; m := fresh END
+RETURN result
+END Answer;
+END Reader.

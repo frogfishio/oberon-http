@@ -1,0 +1,141 @@
+MODULE Limits;
+(* Clients that dribble, stall and vanish, a program that never answers, and more connections than there are places. *)
+IMPORT V := HTTP.Server, M := HTTP.Message, Kit, Text;
+
+CONST Fine = Kit.Fine; Shut = Kit.Shut; Empty = "Content-Length: 0\r\n"; Late = "HTTP/1.1 408 Request Timeout\r\n" + Empty + Shut + "\r\n";
+
+VAR host: STRING; s: V.Server;
+
+PROCEDURE Open(o: V.Options);
+BEGIN Kit.Open(o); s := Kit.s; host := "Host: localhost:" + Kit.PortText() + "\r\n"
+END Open;
+
+PROCEDURE Get(path: STRING): STRING;
+RETURN "GET " + path + " HTTP/1.1\r\n" + host + "\r\n"
+END Get;
+
+(* One byte after the other. Each would be in time, all of them are not. Whether the server ends it. *)
+PROCEDURE Dribbled(i: INTEGER; text: STRING): BOOLEAN;
+BEGIN Kit.Begin; WHILE ~Kit.HasEnded(i) & (Kit.Took() < 15000) DO Kit.TrySay(i, text); Kit.Rest(40); Kit.Listen(i, 1000) END
+RETURN Kit.Ends(i)
+END Dribbled;
+
+PROCEDURE Slow;
+VAR o: V.Options; r: V.Request; i: INTEGER;
+BEGIN
+  V.Defaults(o); ASSERT((o.maxBody = 1048576) & (o.maxConnections = 64) & (o.headMillis = 10000) & (o.bodyMillis = 30000) & (o.answerMillis = 120000) & (o.writeMillis = 30000) & (o.leastRate = 1024) & (o.idleMillis = 60000) & ~o.allowNetwork & (o.hosts = ""));
+  (* The head: from its first byte on. *)
+  o.headMillis := 500; Open(o);
+  Kit.Dial(0); Kit.Rest(700); Kit.Say(0, "GET / HTTP/1.1\r\nX: "); ASSERT(Dribbled(0, "a")); ASSERT(Kit.Took() >= 400); ASSERT(Kit.Took() < 6000); ASSERT(Kit.Taken(0) = Late);
+  (* Again for the next request, and not while one waits for its answer. *)
+  Kit.Dial(0); Kit.Say(0, Get("/")); ASSERT(Kit.Await() = "GET / "); Kit.Rest(700); Kit.Reply(""); ASSERT(Kit.Hears(0, Fine + Empty + "\r\n")); Kit.Rest(700); Kit.Say(0, Get("/")); ASSERT(Kit.Await() = "GET / "); Kit.Reply(""); ASSERT(Kit.Hears(0, Fine + Empty + "\r\n"));
+  (* What the program does with its own time is not the fault of a client. *)
+  Kit.Say(0, "GET / HTTP/1.1\r\n"); Kit.Rest(20); Kit.Sleep(700); Kit.Rest(20); Kit.Say(0, host + "\r\n"); ASSERT(Kit.Await() = "GET / "); Kit.Reply(""); ASSERT(Kit.Hears(0, Fine + Empty + "\r\n")); Kit.Close;
+  (* The body, and nothing of it reaches the program. *)
+  V.Defaults(o); o.bodyMillis := 500; Open(o); Kit.Dial(0); Kit.Say(0, "POST / HTTP/1.1\r\n" + host + "Content-Length: 100000\r\n\r\n"); ASSERT(Dribbled(0, "a")); ASSERT(Kit.Took() >= 400); ASSERT(Kit.Took() < 6000); ASSERT(Kit.Taken(0) = Late);
+  Kit.Dial(0); Kit.Say(0, "POST / HTTP/1.1\r\n" + host + "Transfer-Encoding: chunked\r\n\r\n"); ASSERT(Dribbled(0, "1\r\na\r\n")); ASSERT(Kit.Took() < 6000); ASSERT(Kit.Taken(0) = Late);
+  (* A long one takes its time, as long as enough of it comes. *)
+  Kit.Dial(0); Kit.Say(0, "POST / HTTP/1.1\r\n" + host + "Content-Length: 160000\r\n\r\n"); Kit.Begin; FOR i := 1 TO 15 DO Kit.Say(0, Kit.Many("a", 10000)); Kit.Rest(50) END; Kit.Say(0, Kit.Many("a", 10000)); ASSERT(Kit.Took() > 600); ASSERT(LEN(Kit.Await()) = 160007); Kit.Reply(""); ASSERT(Kit.Hears(0, Fine + Empty + "\r\n")); Kit.Close;
+  (* A client that says nothing. *)
+  V.Defaults(o); o.idleMillis := 300; Open(o); Kit.Dial(0); Kit.Begin; ASSERT(Kit.Ends(0)); ASSERT(Kit.Took() >= 250); ASSERT(Kit.Taken(0) = "");
+  Kit.Dial(0); Kit.Say(0, Get("/")); ASSERT(Kit.Await() = "GET / "); Kit.Begin; Kit.Reply(""); ASSERT(Kit.Hears(0, Fine + Empty + "\r\n")); ASSERT(Kit.Ends(0)); ASSERT(Kit.Took() >= 250); ASSERT(Kit.Taken(0) = ""); Kit.Close;
+  (* The program replies too late: the client has its 503, and the connection is still there for a moment. *)
+  V.Defaults(o); o.answerMillis := 300; Open(o); Kit.Dial(0); Kit.Say(0, Get("/late"));
+  ASSERT(Kit.Await() = "GET /late ");
+  ASSERT(Kit.Hears(0, "HTTP/1.1 503 Service Unavailable\r\n" + Empty + Shut + "\r\n"));
+  ASSERT(V.Reply(s, Kit.request, 200, "", Kit.Encode("too late")) = V.Lost);
+  ASSERT(Kit.Ends(0));
+  ASSERT(Kit.Taken(0) = ""); Kit.Close;
+  (* The program never replies: the client hears of it, and the place is free. *)
+  V.Defaults(o); o.answerMillis := 300; o.maxConnections := 1; Open(o); Kit.Dial(0); Kit.Say(0, Get("/lost")); ASSERT(Kit.Await() = "GET /lost "); r := Kit.request; Kit.Dial(1); Kit.Say(1, Get("/next")); ASSERT(Kit.Await() = "GET /next "); Kit.Reply("");
+  ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = "HTTP/1.1 503 Service Unavailable\r\n" + Empty + Shut + "\r\n"); ASSERT(Kit.Hears(1, Fine + Empty + "\r\n")); ASSERT(V.Reply(s, r, 200, "", Kit.Encode("late")) = V.Lost);
+  (* As long as the program is not in Next it has all the time. *)
+  Kit.Say(1, Get("/busy")); ASSERT(Kit.Await() = "GET /busy "); Kit.Sleep(500); Kit.Reply("done"); ASSERT(Kit.Hears(1, Fine + "Content-Length: 4\r\n\r\ndone")); Kit.Close
+END Slow;
+
+(* A body that never stands still, and comes at less than leastRate. *)
+PROCEDURE Pace;
+VAR o: V.Options; i: INTEGER;
+BEGIN
+  V.Defaults(o); o.bodyMillis := 300; o.leastRate := 100000000; Open(o); Kit.Dial(0); Kit.Say(0, "POST / HTTP/1.1\r\n" + host + "Content-Length: 1000000\r\n\r\n");
+  FOR i := 1 TO 40 DO IF ~Kit.HasEnded(0) THEN Kit.TrySay(0, Kit.Many("a", 10000)); Kit.Rest(20); Kit.Listen(0, 1000) END END; ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = Late); Kit.Close
+END Pace;
+
+PROCEDURE Vanished;
+VAR o: V.Options; r: V.Request; i, status: INTEGER;
+BEGIN
+  V.Defaults(o); Open(o);
+  Kit.Dial(0); Kit.Rest(10); Kit.Hang(0); Kit.Rest(10); Kit.Dial(0); Kit.Say(0, "GET /half"); Kit.Rest(10); Kit.Hang(0); Kit.Rest(10);
+  Kit.Dial(0); Kit.Say(0, "POST /half HTTP/1.1\r\n" + host + "Content-Length: 5\r\n\r\nhell"); Kit.Rest(10); Kit.Hang(0); Kit.Rest(30); Kit.Dial(0); Kit.Say(0, "POST /half HTTP/1.1\r\n" + host + "Transfer-Encoding: chunked\r\n\r\n4\r\nhell\r\n"); Kit.Rest(10); Kit.Hang(0); Kit.Rest(30);
+  (* It has asked, and does not wait. The program hears of it, if not at the first reply, and is never stopped by it. The system may need a moment to
+     tell the server. Nothing else ends this connection so soon: idleMillis and writeMillis are far longer than these 5 s. *)
+  FOR i := 1 TO 20 DO Kit.Dial(0); Kit.Say(0, Get("/")); ASSERT(Kit.Await() = "GET / "); r := Kit.request; Kit.Hang(0); Kit.Rest(1); IF V.Reply(s, r, 200, "", Kit.Encode(Kit.Many("a", 500000))) = V.Ok THEN END;
+    Kit.Begin; REPEAT Kit.Rest(1); status := V.Reply(s, r, 200, "", Kit.Encode("a")); ASSERT((status = V.Lost) OR (status = V.InvalidState)) UNTIL (status = V.Lost) OR (Kit.Took() > 5000);
+    ASSERT(status = V.Lost)
+  END;
+  Kit.Close
+END Vanished;
+
+(* All places are taken. *)
+PROCEDURE Full;
+CONST Places = 16;
+VAR o: V.Options; i: INTEGER; first: V.Request;
+BEGIN
+  V.Defaults(o); o.maxConnections := Places; Open(o);
+  FOR i := 0 TO Places - 1 DO Kit.Dial(i); Kit.Say(i, Get("/")); ASSERT(Kit.Await() = "GET / "); Kit.Reply(""); ASSERT(Kit.Hears(i, Fine + Empty + "\r\n")) END;
+  (* All of them idle: the oldest goes, at once and without a word, and only that one. *)
+  Kit.Begin; Kit.Dial(Places); Kit.Say(Places, Get("/new"));
+  ASSERT(Kit.Await() = "GET /new ");  (* though every place is taken *)
+  ASSERT(Kit.Took() < 900); Kit.Reply("");
+  ASSERT(Kit.Hears(Places, Fine + Empty + "\r\n"));
+  ASSERT(Kit.Ends(0));  (* the oldest *)
+  ASSERT(Kit.Taken(0) = ""); FOR i := 1 TO Places DO ASSERT(Kit.IsQuiet(i)) END;
+  (* The one that was used last stays. *)
+  Kit.Say(1, Get("/")); ASSERT(Kit.Await() = "GET / "); Kit.Reply(""); ASSERT(Kit.Hears(1, Fine + Empty + "\r\n")); Kit.Dial(0); Kit.Say(0, Get("/new")); ASSERT(Kit.Await() = "GET /new "); Kit.Reply(""); ASSERT(Kit.Ends(2)); ASSERT(Kit.IsQuiet(1)); Kit.Close;
+  (* Those that have never said a word go too, after a moment. *)
+  Open(o); FOR i := 0 TO Places - 1 DO Kit.Dial(i) END; Kit.Rest(50); Kit.Begin; Kit.Dial(Places); Kit.Say(Places, Get("/new")); ASSERT(Kit.Await() = "GET /new "); ASSERT(Kit.Took() < 10000); Kit.Reply(""); ASSERT(Kit.Hears(Places, Fine + Empty + "\r\n")); Kit.Close;
+  (* Those that wait for an answer stay, and the new one waits until a place is free. *)
+  o.maxConnections := 2; Open(o); FOR i := 0 TO 1 DO Kit.Dial(i); Kit.Say(i, Get("/")); ASSERT(Kit.Await() = "GET / "); IF i = 0 THEN first := Kit.request END END; Kit.Dial(2); Kit.Say(2, Get("/third")); Kit.Rest(1300); ASSERT(Kit.IsQuiet(0) & Kit.IsQuiet(1));
+  Kit.ReplyTo(first, "a"); ASSERT(Kit.Await() = "GET /third "); Kit.Reply("c"); ASSERT(Kit.Hears(0, Fine + "Content-Length: 1\r\n\r\na")); ASSERT(Kit.Ends(0)); ASSERT(Kit.Hears(2, Fine + "Content-Length: 1\r\n\r\nc")); ASSERT(Kit.IsQuiet(1)); Kit.Close
+END Full;
+
+(* More of them than one node of the table has places for, or two below each other: each keeps its own, and a place is used again. 75, because the table
+   gets its third level with the 73rd: 8 places in the first node and 64 below it. *)
+PROCEDURE Many;
+CONST Crowd = 75;
+VAR o: V.Options; i, k: INTEGER;
+BEGIN
+  V.Defaults(o); o.maxConnections := 1000000; Open(o); FOR i := 0 TO Crowd - 1 DO Kit.Dial(i); Kit.Rest(1) END;
+  FOR k := 1 TO 2 DO
+    FOR i := 0 TO Crowd - 1 DO Kit.Say(i, Get("/" + Text.FromInt(i))) END;
+    FOR i := 0 TO Crowd - 1 DO ASSERT(Text.StartsWith(Kit.Await(), "GET /")); Kit.Reply(Kit.request.path) END;
+    FOR i := 0 TO Crowd - 1 DO ASSERT(Kit.Hears(i, Fine + "Content-Length: " + Text.FromInt(LEN(Text.FromInt(i)) + 1) + "\r\n\r\n/" + Text.FromInt(i))) END;
+    IF k = 1 THEN FOR i := 0 TO Crowd - 1 BY 3 DO Kit.Hang(i) END; Kit.Rest(50); FOR i := 0 TO Crowd - 1 BY 3 DO Kit.Dial(i); Kit.Rest(1) END END
+  END;
+  Kit.Close
+END Many;
+
+(* What was refused is there for a log, once, and of too much of it the latest. *)
+PROCEDURE Refused;
+VAR o: V.Options; refusal: V.Refusal; i: INTEGER;
+
+  PROCEDURE Gets(head, code: STRING);
+  BEGIN Kit.Dial(0); Kit.Say(0, head); ASSERT(Kit.Ends(0)); ASSERT(Text.StartsWith(Kit.Taken(0), "HTTP/1.1 " + code))
+  END Gets;
+
+  PROCEDURE Tells(code: INTEGER; why: STRING): BOOLEAN;
+  RETURN V.NextRefusal(s, refusal) & (refusal.code = code) & Text.Contains(refusal.why, why)
+  END Tells;
+
+BEGIN
+  V.Defaults(o); Open(o); Kit.Dial(0); Kit.Say(0, "GET /" + Kit.Many("a", 8000) + " HTTP/1.1\r\n" + host + "Cookie: " + Kit.Many("b", 7000) + "\r\n\r\n"); ASSERT(Kit.Comes(0)); ASSERT(LEN(Kit.request.target) = 8001); Kit.Reply(""); ASSERT(~V.NextRefusal(s, refusal)); Kit.Close;
+  o.maxHead := 65536; Open(o); Kit.Dial(0); Kit.Say(0, "GET / HTTP/1.1\r\n" + host + "Cookie: "); FOR i := 1 TO 5 DO Kit.Say(0, Kit.Many("b", 13000)); Kit.Rest(20) END; Kit.Say(0, "\r\n\r\n"); ASSERT(Kit.Comes(0)); Kit.Reply(""); Kit.Close;
+  o.maxHead := 1000; Open(o); Gets("GET /" + Kit.Many("a", 1000) + " HTTP/1.1\r\n", "414"); Gets("GET / HTTP/1.1\r\n" + host + "X: " + Kit.Many("a", 1000) + "\r\n", "431"); Gets("GET / HTTP/1.1\r\nHost: b\r\n\r\n", "421");
+  ASSERT(Tells(414, "than the 1000 bytes")); ASSERT(Tells(431, "than 1000 bytes")); ASSERT(Tells(421, "host 'b'")); ASSERT(~V.NextRefusal(s, refusal)); ASSERT(refusal.code = 421);
+  FOR i := 1 TO 103 DO Gets("GET / HTTP/1.1\r\nHost: b" + Text.FromInt(i) + "\r\n\r\n", "421") END; FOR i := 4 TO 103 DO ASSERT(Tells(421, "'b" + Text.FromInt(i) + "'")) END; ASSERT(~V.NextRefusal(s, refusal)); Kit.Close; ASSERT(~V.NextRefusal(s, refusal))
+END Refused;
+
+PROCEDURE Run*;
+BEGIN Refused; Slow; Pace; Vanished; Full; Many
+END Run;
+END Limits.

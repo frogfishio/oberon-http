@@ -1,0 +1,57 @@
+MODULE Main;
+(* 3 strangers ask for 100000 numbers and read nothing. A visitor who comes meanwhile is answered within a second, a long answer comes
+   whole, and when the strangers are gone their places are free again: everything in this one process, so whoever waited would wait for ever.
+   With the stand-in for Net.TCP in tests/server/stdlib, which keeps 256 KiB for a connection. The system itself may take a whole answer. No more
+   strangers, because many small writes that nobody reads take about three times their size of the memory that all programs need for the network. *)
+IMPORT Answers, Server := HTTP.Server, TCP := Net.TCP, IP := Net.IP, IO, Text, Time;
+
+CONST Needed = TCP.StandIn;   (* no StandIn? This test needs the module Net.TCP from tests/server/stdlib, see README, Running the tests *)
+      Strangers = 3;  Soon = 1000;
+      Patience = 60000;    (* against waiting for ever *)
+
+VAR server: Server.Server; options: Server.Options; strangers: ARRAY Strangers OF TCP.Stream; block: ARRAY 65536 OF BYTE;
+    clock: Time.Clock; begun: Time.Instant;
+
+PROCEDURE Start;
+BEGIN Time.Now(clock, begun)
+END Start;
+
+PROCEDURE Millis(): INTEGER;
+VAR took: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, begun, took))
+RETURN Time.InMilliseconds(took)
+END Millis;
+
+PROCEDURE Ask(VAR stream: TCP.Stream; target: STRING);
+VAR there: IP.Endpoint; words: STRING; i, n, code: INTEGER;
+BEGIN
+  ASSERT(IP.ParseEndpoint("127.0.0.1:" + Text.FromInt(Server.Port(server)), there)); code := TCP.Connect(stream, there); WHILE code = IO.WouldBlock DO code := TCP.Finish(stream) END;
+  words := "GET " + target + " HTTP/1.1\r\nHost: localhost:" + Text.FromInt(Server.Port(server)) + "\r\nConnection: close\r\n\r\n";
+  FOR i := 0 TO LEN(words) - 1 DO block[i] := ORD(words[i]) END; ASSERT(TCP.WriteSome(stream, block, 0, LEN(words), n) = IO.Ok); ASSERT(n = LEN(words))
+END Ask;
+
+(* How many lines come, with those of the head and of the chunks, and in what time. *)
+PROCEDURE Visit(target: STRING; VAR lines: INTEGER): INTEGER;
+VAR stream: TCP.Stream; i, n, code: INTEGER; ended: BOOLEAN;
+BEGIN
+  Start; Ask(stream, target); lines := 0;
+  WHILE ~ended & (Millis() < Patience) DO
+    ASSERT(Answers.Turn(server, 0) = Server.Ok); code := TCP.ReadSome(stream, block, 0, LEN(block), n); FOR i := 0 TO n - 1 DO IF block[i] = 10 THEN INC(lines) END END;
+    ended := (code # IO.Ok) & (code # IO.WouldBlock)
+  END;
+  code := TCP.Close(stream)
+RETURN Millis()
+END Visit;
+
+PROCEDURE main(): INTEGER;
+VAR i, lines, took, tries: INTEGER;
+BEGIN
+  Server.Defaults(options); ASSERT(Server.Open(server, 0, options) = Server.Ok);
+  FOR i := 0 TO Strangers - 1 DO Ask(strangers[i], "/numbers?to=100000"); ASSERT(Answers.Turn(server, 0) = Server.Ok) END; Start; WHILE Millis() < 1000 DO ASSERT(Answers.Turn(server, 10) = Server.Ok) END;
+  ASSERT(Answers.Count() = Strangers); tries := 0; REPEAT took := Visit("/", lines); INC(tries) UNTIL (took <= Soon) OR (tries = 3); ASSERT((took <= Soon) & (lines >= 5));    (* soon *)
+  took := Visit("/numbers?to=100000", lines); ASSERT((lines > 100000) & (lines < 103000));    (* whole *)
+  FOR i := 0 TO Strangers - 1 DO ASSERT(TCP.Close(strangers[i]) = IO.Ok) END; Start; WHILE (Answers.Count() > 0) & (Millis() < 5000) DO ASSERT(Answers.Turn(server, 10) = Server.Ok) END; ASSERT(Answers.Count() = 0);    (* places *)
+  i := Server.Close(server, 1000)
+RETURN 0
+END main;
+END Main.

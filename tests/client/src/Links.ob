@@ -1,0 +1,69 @@
+(* URLs and Location headers, without a server. *)
+MODULE Links;
+IMPORT Kit, L := HTTP.Internal.Link, C := HTTP.ClientProtocol, Text;
+
+VAR place: L.Place;
+
+(* The header Host and the target, or the status. What comes out can always be sent. *)
+PROCEDURE Of(url: STRING): STRING;
+VAR status: INTEGER; ask: C.Request; result: STRING;
+BEGIN
+  status := L.Parse(url, place); result := Text.FromInt(status);
+  IF status = L.Ok THEN ask.method := "GET"; ask.host := place.host; ask.target := place.target; ASSERT(C.Check(ask) = C.Ok); result := place.host + " " + place.target END
+RETURN result
+END Of;
+
+(* Where a server at http://a.example/b/c?d sends us with these bytes. *)
+PROCEDURE ToBytes(location: BYTES): STRING;
+VAR from, next: L.Place; status: INTEGER; result: STRING; ask: C.Request;
+BEGIN
+  ASSERT(L.Parse("http://a.example/b/c?d", from) = L.Ok); status := L.Follow(from, location, next); result := Text.FromInt(status);
+  IF status = L.Ok THEN ask.method := "GET"; ask.host := next.host; ask.target := next.target; ASSERT(C.Check(ask) = C.Ok); result := next.url ELSE ASSERT(LEN(next.url) = 0) END
+RETURN result
+END ToBytes;
+
+PROCEDURE To(location: STRING): STRING;
+RETURN ToBytes(Text.Encode(location))
+END To;
+
+PROCEDURE Pasted;
+BEGIN
+  ASSERT(Of("http://a.example") = "a.example /"); ASSERT((place.name = "a.example") & (place.port = 80) & ~place.isSecure & (place.url = "http://a.example")); ASSERT(Of("HTTP://A.example:80/x") = "A.example /x"); ASSERT(Of("http://a:/x") = "a /x"); ASSERT(Of("http://a:0080/x") = "a /x"); ASSERT(Of("http://a?b=1/2") = "a /?b=1/2"); ASSERT(Of("http://a/?") = "a /?");
+  ASSERT(Of("http://[::1]:8080/x") = "[::1]:8080 /x"); ASSERT((place.name = "::1") & (place.port = 8080)); ASSERT(Of("http://my_service:8080/") = "my_service:8080 /"); ASSERT(Of("https://a/x") = "a /x"); ASSERT(place.isSecure & (place.port = 443)); ASSERT(Of("https://a:80/") = "a:80 /"); ASSERT(Of("http://a:443/") = "a:443 /");
+  (* The part after # stays here. *)
+  ASSERT(Of("http://a/x?y#z[é]") = "a /x?y"); ASSERT(place.url = "http://a/x?y"); ASSERT(Of("http://a#z") = "a /");
+  ASSERT(Of("http://x/?filter[name]=x") = "x /?filter%5Bname%5D=x"); ASSERT(Of("http://x/a[1]|b^c?[]|\\^`{}%20") = "x /a%5B1%5D%7Cb%5Ec?%5B%5D%7C%5C%5E%60%7B%7D%20"); ASSERT(place.url = "http://x/a%5B1%5D%7Cb%5Ec?%5B%5D%7C%5C%5E%60%7B%7D%20"); ASSERT(Of("http://[::1]/[") = "[::1] /%5B");
+  ASSERT(Of("") = "1"); ASSERT(Of("/x") = "1"); ASSERT(Of("a.example/x") = "1"); ASSERT(Of("localhost:8080/x") = "1"); ASSERT(Of("http:/a/x") = "1"); ASSERT(Of("http:///x") = "1"); ASSERT(Of("//a/x") = "1"); ASSERT(Of("ftp://a/x") = "2"); ASSERT(Of("http://u@a/") = "1"); ASSERT(Of("http://u:p@a/") = "1"); ASSERT(Of("http://@a/") = "1");
+  ASSERT(Of("http://%65vil.example/") = "1"); ASSERT(Of("http://a%2Fb/") = "1"); ASSERT(Of("https:a.example") = "1"); ASSERT(Of("https:///a.example") = "1"); ASSERT(Of("///a.example") = "1");
+  ASSERT(Of("http://a:0/") = "1"); ASSERT(Of("http://a:65536/") = "1"); ASSERT(Of("http://a:99999999999999999999/") = "1"); ASSERT(Of("http://a:-1/") = "1"); ASSERT(Of("http://a b/") = "1"); ASSERT(Of("http://a\\b/") = "1"); ASSERT(Of("http://a/b\\c") = "1"); ASSERT(Of("http://a/b c") = "1"); ASSERT(Of("http://a/é") = "1"); ASSERT(Of("http://a/{") = "1"); ASSERT(Of("http://a/%2") = "1"); ASSERT(Of("http://a/\"") = "1"); ASSERT(Of("http://a/\r\nX: 1") = "1"); ASSERT(Of("http://a/?\u{0}") = "1"); ASSERT(Of(" http://a/") = "1"); ASSERT(Of("http://[::1/") = "1");
+  ASSERT(Of("http://a/" + "\u{10FFFF}") = "1")
+END Pasted;
+
+PROCEDURE Sent;
+VAR long: STRING; bad: BYTES; from, next: L.Place;
+BEGIN
+  ASSERT(To("/x") = "http://a.example/x"); ASSERT(To("x?y") = "http://a.example/b/x?y"); ASSERT(To("../../x") = "http://a.example/x"); ASSERT(To("?e") = "http://a.example/b/c?e"); ASSERT(To("//b/x") = "http://b/x"); ASSERT(To("http://b:81") = "http://b:81"); ASSERT(To("") = "http://a.example/b/c?d"); ASSERT(To("#x") = "http://a.example/b/c?d"); ASSERT(To("https://b/") = "https://b/");
+  ASSERT(To("/a b[1]?q=a b|c") = "http://a.example/a%20b%5B1%5D?q=a%20b%7Cc"); ASSERT(To("/caf\u{E9}?\u{20AC}") = "http://a.example/caf%C3%A9?%E2%82%AC"); ASSERT(ToBytes(Text.Encode("/caf") + Kit.Latin()) = "http://a.example/caf%E9"); ASSERT(To("/%20%5B") = "http://a.example/%20%5B"); ASSERT(To("/x?u=http://b/[1]") = "http://a.example/x?u=http://b/%5B1%5D"); ASSERT(To("//[::1]:81/[") = "http://[::1]:81/%5B");
+  (* A browser goes to evil.example with these. Here they lead nowhere. *)
+  ASSERT(To("https:evil.example") = "18"); ASSERT(To("https:/evil.example") = "18"); ASSERT(To("https:///evil.example") = "18"); ASSERT(To("///evil.example") = "18"); ASSERT(To("http://%65vil.example/") = "18"); ASSERT(To("http:/..//evil.example") = "18"); ASSERT(To("/..//evil.example") = "http://a.example//evil.example");
+  ASSERT(To("/a\tb") = "18"); ASSERT(To("/a\r\nb") = "18"); ASSERT(To("/a\u{0}b") = "18"); ASSERT(To("/a\u{7F}b") = "18"); ASSERT(To("/a\\b") = "18"); ASSERT(To("\\\\b/x") = "18"); ASSERT(To("/\\b/x") = "18"); ASSERT(To("http://b\\c/") = "18"); ASSERT(To("http://caf\u{E9}/") = "18"); ASSERT(To("http://a b/") = "18"); ASSERT(To("/%zz") = "18"); ASSERT(To("http://u:p@b/") = "18"); ASSERT(To("http:x") = "18"); ASSERT(To("http://b:0/") = "18"); ASSERT(To("ftp://b/") = "2");
+  ASSERT(Text.Repeat("\u{E9}", 12000, long)); ASSERT(To("/" + long) = "3"); ASSERT(Text.Repeat("x", 70000, long)); ASSERT(Of("http://a/" + long) = "3"); ASSERT(Text.Repeat("x", 60000, long)); ASSERT(Text.EndsWith(Of("http://a/" + long), "xx"));
+  ASSERT(L.Parse("https://a/", from) = L.Ok); ASSERT(L.Follow(from, BYTES("http://a/"::bytes), next) = L.NotEncrypted); ASSERT(LEN(next.url) = 0)
+END Sent;
+
+PROCEDURE Same(a, b: STRING): BOOLEAN;
+VAR first, second: L.Place;
+BEGIN ASSERT((L.Parse(a, first) = L.Ok) & (L.Parse(b, second) = L.Ok))
+RETURN L.SameServer(first, second)
+END Same;
+
+PROCEDURE Run*;
+BEGIN
+  Pasted; Sent;
+  ASSERT(Same("http://a/x", "http://A:80/y"));
+  ASSERT(~Same("http://a:81/", "http://a:82/"));
+  ASSERT(~Same("http://a/", "http://b/"));
+  ASSERT(~Same("http://a:81/", "https://a:81/"));
+  ASSERT(~Same("http://a/", "http://a./"))
+END Run;
+END Links.

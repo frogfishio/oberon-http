@@ -1,0 +1,96 @@
+MODULE Main;
+(* curl on this computer, which knows nothing of this library, against HTTP.Server. Not one of the usual tests, because it needs curl.
+   It takes two words: an empty folder that may be written, as a whole path, and curl.
+
+     curl-judge /tmp/new-folder /usr/bin/curl *)
+IMPORT V := HTTP.Server, M := HTTP.Message, P := Process.Children, Process, Files := IO.Files, IO, Text;
+
+CONST Size = 300000; Many = 10; Places = 4;   (* few, because the system's memory for connections belongs to every program on the computer *)
+
+VAR s: V.Server; work, curl, base: STRING; args: ARRAY 30 OF STRING; count: INTEGER; asked: V.Request; big: BYTES;
+
+PROCEDURE Word(i: INTEGER): STRING;
+VAR word: STRING;
+BEGIN ASSERT(Process.Argument(i, word) = Process.Ok)
+RETURN word
+END Word;
+
+PROCEDURE Read(name: STRING): STRING;
+VAR text: STRING; report: Files.Report;
+BEGIN ASSERT(Files.ReadText(work + name, 100000000, text, report) = IO.Ok)
+RETURN text
+END Read;
+
+(* The server says what it was asked for. *)
+(* The bytes are the same. Reading them as text would take longer than all of curl. *)
+PROCEDURE IsBig(name: STRING): BOOLEAN;
+VAR data: BYTES; report: Files.Report;
+BEGIN ASSERT(Files.ReadAll(work + name, 100000000, data, report) = IO.Ok)
+RETURN data = big
+END IsBig;
+
+PROCEDURE Answer(r: V.Request);
+VAR h: M.Headers; status, i: INTEGER;
+BEGIN
+  asked := r; ASSERT(M.Add(h, "X-Method", r.method) = M.Ok);
+  IF r.path = "/file" THEN status := V.ReplyFile(s, r, work + "/big", "text/plain")
+  ELSIF r.path = "/pieces" THEN status := V.Start(s, r, 200, V.Unknown, h); WHILE (status = V.Ok) & (i < 30) DO status := V.WriteAndWait(s, r, Text.Encode(Text.FromInt(i) + "\n")); INC(i) END; ASSERT(V.End(s, r) = V.Ok)
+  ELSE status := V.Send(s, r, 200, h, r.body) END;
+  ASSERT(status = V.Ok)
+END Answer;
+
+PROCEDURE Add(word: STRING);
+BEGIN args[count] := word; INC(count)
+END Add;
+
+(* Run curl with these words, with "|" between them, and serve it. What it says about the transfer is in "said". *)
+PROCEDURE Curl(words: STRING);
+VAR child: P.Child; outcome: P.Outcome; r: V.Request; scan: Text.Scanner; word: STRING; status: INTEGER;
+BEGIN
+  count := 0; Add("-q"); Add("-sS"); Add("--noproxy"); Add("*"); Add("--max-time"); Add("60"); ASSERT(Text.Fields(words, "|", scan)); WHILE Text.NextField(scan, word) DO Add(word) END;
+  ASSERT(P.Start(child, curl, args, count) = P.Ok);
+  REPEAT status := V.Next(s, 5, r); IF status = V.Ok THEN Answer(r) ELSE ASSERT(status = V.TimedOut) END; status := P.Wait(child, 0, outcome) UNTIL status # P.Pending;
+  ASSERT(status = P.Ok); ASSERT(P.Succeeded(outcome))
+END Curl;
+
+PROCEDURE Got(words: STRING): STRING;
+BEGIN Curl("-D|" + work + "/head|-o|" + work + "/body|" + words)
+RETURN Read("/body")
+END Got;
+
+PROCEDURE GotBig(words: STRING): BOOLEAN;
+BEGIN Curl("-D|" + work + "/head|-o|" + work + "/body|" + words)
+RETURN IsBig("/body")
+END GotBig;
+
+PROCEDURE Head(line: STRING): BOOLEAN;
+RETURN Text.Contains(Read("/head"), line + "\r\n")
+END Head;
+
+PROCEDURE Check;
+VAR long, lines, value: STRING; report: Files.Report; i: INTEGER;
+BEGIN
+  ASSERT(Text.Repeat("tide", Size, long)); big := Text.Encode(long); ASSERT(Files.WriteText(work + "/big", long, report) = IO.Ok); FOR i := 0 TO 29 DO lines := lines + Text.FromInt(i) + "\n" END;
+  ASSERT(Got("-d|a=1|" + base + "/x%20y?day=1") = "a=1"); ASSERT((asked.path = "/x y") & (asked.method = "POST")); ASSERT(Head("HTTP/1.1 200 OK") & Head("X-Method: POST")); ASSERT(Got(base + "/pieces") = lines); ASSERT(Head("Transfer-Encoding: chunked")); ASSERT(GotBig(base + "/file")); ASSERT(GotBig("--compressed|" + base + "/file"));
+  (* HEAD, and HTTP/1.0 with a body whose end is that of the connection. *)
+  ASSERT(Got("-I|" + base + "/file") = Read("/head")); ASSERT(Head("Content-Length: " + Text.FromInt(4 * Size)));
+  ASSERT(Got("--http1.0|" + base + "/pieces") = lines); ASSERT(~Head("Transfer-Encoding: chunked") & Head("Connection: close")); ASSERT(GotBig("--http1.0|" + base + "/file")); ASSERT(Got("--http1.0|-H|Connection: keep-alive|-d|a|" + base + "/") = "a"); ASSERT(Head("Connection: keep-alive"));
+  (* An offer of HTTP/2 is passed over, also with a body. *)
+  ASSERT(Got("--http2|-d|a=2|" + base + "/") = "a=2"); ASSERT(M.Find(asked.headers, "Upgrade", value)); ASSERT(value = "h2c"); ASSERT(Head("HTTP/1.1 200 OK") & ~Head("HTTP/1.1 101 Switching Protocols"));
+  (* curl waits for a word before it sends much, and it sends pieces if it does not know how much. *)
+  ASSERT(GotBig("-H|Expect: 100-continue|--expect100-timeout|50|--data-binary|@" + work + "/big|" + base + "/")); ASSERT(Head("HTTP/1.1 100 Continue")); ASSERT(GotBig("-H|Transfer-Encoding: chunked|-T|" + work + "/big|" + base + "/up")); ASSERT((asked.method = "PUT") & M.Find(asked.headers, "Transfer-Encoding", value));
+  (* Refused, and curl hears why although it is still sending. *)
+  ASSERT(Files.WriteText(work + "/huge", long + long + long, report) = IO.Ok); ASSERT(Got("-H|Expect:|--data-binary|@" + work + "/huge|" + base + "/") = ""); ASSERT(Head("HTTP/1.1 413 Content Too Large")); ASSERT(Got("-H|Host: tide.example|" + base + "/") = ""); ASSERT(Head("HTTP/1.1 421 Misdirected Request")); ASSERT(Got("--path-as-is|" + base + "/a/../../b") = ""); ASSERT(Head("HTTP/1.1 400 Bad Request"));
+  (* The same connection for all of them, and then more at once than there are places. *)
+  ASSERT(Files.WriteText(work + "/said", "", report) = IO.Ok); Curl("-w|%output{" + work + "/said}%{num_connects} |-o|" + work + "/n#1|-d|b|" + base + "/n[1-20]"); ASSERT(asked.path = "/n20"); ASSERT(Read("/n20") = "b"); ASSERT(Text.StartsWith(Read("/said"), "0 "));
+  Curl("-Z|--parallel-immediate|--parallel-max|" + Text.FromInt(Many) + "|-o|" + work + "/m#1|" + base + "/file?n=[1-" + Text.FromInt(Many) + "]"); FOR i := 1 TO Many DO ASSERT(IsBig("/m" + Text.FromInt(i))) END
+END Check;
+
+PROCEDURE main(): INTEGER;
+VAR o: V.Options;
+BEGIN
+  work := Word(0); curl := Word(1); V.Defaults(o); o.maxBody := 3 * Size * 2; o.maxConnections := Places; ASSERT(V.Open(s, 0, o) = V.Ok); base := "http://localhost:" + Text.FromInt(V.Port(s));
+  Check; ASSERT(V.Close(s, 2000) = V.Ok)
+RETURN 0
+END main;
+END Main.

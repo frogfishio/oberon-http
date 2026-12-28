@@ -1,0 +1,152 @@
+(** Internal, and may change in any version: which bytes HTTP allows where. HTTP, HTTP.Message and HTTP.ClientProtocol share it, so there
+   is one set of these rules for what arrives and for what is sent. It works on plain bytes and needs no heap. *)
+MODULE HTTP.Internal.Syntax;
+
+PROCEDURE White*(ch: INTEGER): BOOLEAN;
+BEGIN RETURN (ch = 32) OR (ch = 9) END White;
+
+PROCEDURE Lower*(ch: INTEGER): INTEGER;
+BEGIN
+  IF (ch >= 65) & (ch <= 90) THEN INC(ch, 32) END;
+  RETURN ch
+END Lower;
+
+(* One byte of a method or of the name of a field. *)
+PROCEDURE IsNameByte*(ch: INTEGER): BOOLEAN;
+BEGIN
+  RETURN ((ch >= 48) & (ch <= 57)) OR ((ch >= 65) & (ch <= 90))
+      OR ((ch >= 97) & (ch <= 122)) OR (ch = 33) OR ((ch >= 35) & (ch <= 39))
+      OR (ch = 42) OR (ch = 43) OR (ch = 45) OR (ch = 46)
+      OR ((ch >= 94) & (ch <= 96)) OR (ch = 124) OR (ch = 126)
+END IsNameByte;
+
+PROCEDURE IsDigit*(c: INTEGER): BOOLEAN;
+BEGIN RETURN (c >= 48) & (c <= 57) END IsDigit;
+
+PROCEDURE IsHex(c: INTEGER): BOOLEAN;
+BEGIN RETURN IsDigit(c) OR ((Lower(c) >= 97) & (Lower(c) <= 102)) END IsHex;
+
+PROCEDURE IsLetter(c: INTEGER): BOOLEAN;
+BEGIN RETURN (Lower(c) >= 97) & (Lower(c) <= 122) END IsLetter;
+
+(* Check literals directly in the retained bytes. No temporary STRING. *)
+PROCEDURE HostFour(data: ARRAY OF BYTE; pos, stop: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN; parts, start, value: INTEGER;
+BEGIN
+  ok := TRUE; parts := 0;
+  WHILE ok & (parts < 4) DO   (* LIMITS.md#fixed-by-the-standards *)
+    start := pos; value := 0;
+    WHILE (pos < stop) & IsDigit(data[pos]) & (pos - start < 3) DO   (* LIMITS.md#fixed-by-the-standards *)
+      value := value * 10 + data[pos] - 48; INC(pos)
+    END;
+    INC(parts);
+    ok := (pos > start) & (value <= 255) & ((pos = start + 1) OR (data[start] # 48));   (* LIMITS.md#fixed-by-the-standards *)
+    IF parts < 4 THEN ok := ok & (pos < stop) & (data[pos] = 46); INC(pos) END   (* LIMITS.md#fixed-by-the-standards *)
+  END;
+  RETURN ok & (pos = stop)
+END HostFour;
+
+PROCEDURE HostSix(data: ARRAY OF BYTE; pos, stop: INTEGER): BOOLEAN;
+VAR ok, gap: BOOLEAN; groups, start: INTEGER;
+BEGIN
+  groups := 0; gap := FALSE; ok := pos < stop;
+  IF ok & (data[pos] = 58) THEN
+    gap := (pos + 1 < stop) & (data[pos + 1] = 58); ok := gap; INC(pos, 2)
+  END;
+  WHILE ok & (pos < stop) DO
+    start := pos;
+    WHILE (pos < stop) & IsHex(data[pos]) DO INC(pos) END;
+    IF (pos < stop) & (data[pos] = 46) THEN
+      ok := HostFour(data, start, stop); INC(groups, 2); pos := stop
+    ELSE
+      ok := (pos > start) & (pos - start <= 4); INC(groups);   (* LIMITS.md#fixed-by-the-standards *)
+      IF ok & (pos < stop) THEN
+        ok := (data[pos] = 58) & (pos + 1 < stop); INC(pos);
+        IF ok & (data[pos] = 58) THEN ok := ~gap; gap := TRUE; INC(pos) END
+      END
+    END
+  END;
+  RETURN ok & ((gap & (groups < 8)) OR (~gap & (groups = 8)))   (* LIMITS.md#fixed-by-the-standards *)
+END HostSix;
+
+PROCEDURE HostLabels(data: ARRAY OF BYTE; pos, stop: INTEGER): BOOLEAN;
+VAR first, label, c, dots: INTEGER; ok, numeric: BOOLEAN;
+BEGIN
+  first := pos; dots := 0; numeric := TRUE;
+  IF (pos < stop) & (data[stop - 1] = 46) THEN DEC(stop) END;
+  ok := (pos < stop) & (stop - pos <= 253);   (* LIMITS.md#fixed-by-the-standards *)
+  WHILE ok & (pos < stop) DO
+    label := pos;
+    WHILE ok & (pos < stop) & (data[pos] # 46) DO
+      c := data[pos]; numeric := numeric & IsDigit(c);
+      ok := IsLetter(c) OR IsDigit(c) OR (c = 95) OR ((pos > label) & (c = 45)); INC(pos)
+    END;
+    ok := ok & (pos > label) & (pos - label <= 63) & (data[pos - 1] # 45);   (* LIMITS.md#fixed-by-the-standards *)
+    IF pos < stop THEN INC(pos); INC(dots); ok := ok & (pos < stop) END
+  END;
+  IF ok & numeric & (dots > 0) THEN ok := HostFour(data, first, stop) END;
+  RETURN ok
+END HostLabels;
+
+PROCEDURE HostAuthority*(data: ARRAY OF BYTE; first, stop: INTEGER): BOOLEAN;
+VAR i, port: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := first;
+  IF (i < stop) & (data[i] = 91) THEN
+    INC(i);
+    WHILE (i < stop) & (data[i] # 93) DO INC(i) END;
+    ok := (i < stop) & HostSix(data, first + 1, i); INC(i)
+  ELSE
+    WHILE (i < stop) & (data[i] # 58) DO INC(i) END;
+    ok := HostLabels(data, first, i)
+  END;
+  IF ok & (i < stop) THEN
+    ok := (data[i] = 58) & (i + 1 < stop); INC(i); port := 0;
+    WHILE ok & (i < stop) DO
+      port := port * 10 + data[i] - 48;
+      ok := IsDigit(data[i]) & (port <= 65535); INC(i)   (* LIMITS.md#fixed-by-the-standards *)
+    END
+  END;
+  RETURN ok
+END HostAuthority;
+
+(* What may stand in a path and, after a question mark, in a query. Escapes stay as they are, so that a later layer
+   decides what they mean. RFC 3986 lets a sender write fewer characters than browsers do. asBrowser takes what they
+   leave unescaped too: [ ] | in both parts, and ^ ` { } and the backslash in the query. It takes ^ in the path as well,
+   because not all of them escape it there. A backslash in the path stays refused: some systems take it for a slash. *)
+PROCEDURE Visible*(data: ARRAY OF BYTE; pos, stop: INTEGER; asBrowser: BOOLEAN): BOOLEAN;
+VAR ok, inQuery: BOOLEAN; c: INTEGER;
+BEGIN
+  ok := TRUE; inQuery := FALSE;
+  WHILE ok & (pos < stop) DO
+    c := data[pos]; INC(pos);
+    IF c = 37 THEN
+      ok := (pos + 2 <= stop) & IsHex(data[pos]) & IsHex(data[pos + 1]);
+      INC(pos, 2)
+    ELSE
+      IF c = 63 THEN inQuery := TRUE END;
+      ok := IsLetter(c) OR IsDigit(c) OR (c = 33) OR (c = 36) OR (c = 38)
+            OR ((c >= 39) & (c <= 47)) OR (c = 58) OR (c = 59) OR (c = 61)
+            OR (c = 63) OR (c = 64) OR (c = 95) OR (c = 126)
+            OR asBrowser & ((c = 91) OR (c = 93) OR (c = 94) OR (c = 124))
+            OR asBrowser & inQuery & ((c = 92) OR (c = 96) OR (c = 123) OR (c = 125))
+    END
+  END;
+  RETURN ok
+END Visible;
+
+PROCEDURE Origin*(data: ARRAY OF BYTE; pos, stop: INTEGER; asBrowser: BOOLEAN): BOOLEAN;
+BEGIN RETURN (pos < stop) & (data[pos] = 47) & Visible(data, pos, stop, asBrowser) END Origin;
+
+(* One byte of the value of a field: no line end, no NUL and no other control character but the tab. *)
+PROCEDURE IsValueByte*(b: INTEGER): BOOLEAN;
+BEGIN RETURN (b = 9) OR (b >= 32) & (b # 127) END IsValueByte;
+
+(* A path that starts with a slash, and perhaps a query. *)
+PROCEDURE IsTarget*(data: ARRAY OF BYTE; count: INTEGER): BOOLEAN;
+BEGIN RETURN (count <= LEN(data)) & Origin(data, 0, count, FALSE) END IsTarget;
+
+(* A name or an address, an IPv6 address in brackets, and perhaps a port. *)
+PROCEDURE IsHost*(data: ARRAY OF BYTE; count: INTEGER): BOOLEAN;
+BEGIN RETURN (count > 0) & (count <= LEN(data)) & HostAuthority(data, 0, count) END IsHost;
+END HTTP.Internal.Syntax.

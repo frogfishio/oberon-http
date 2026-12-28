@@ -1,0 +1,53 @@
+(* Texts block by block. Text.Encode, Text.Substr and Text.LowerASCII go character by character and make a value for each, which
+   takes many times as long, and every request and answer needs them.
+   STOPGAP: this is so in stdlib 1.0.0. Measure again with 1.1.0, and take those of the stdlib if they are as fast. *)
+MODULE HTTP.Internal.Flat;
+IMPORT Managed := Bytes.Managed, U := Text.UTF8;
+
+CONST Block = 4096; Usual = 256;   (* LIMITS.md#blocks-for-moving *)
+
+(* So that value + more can stay in its place: nobody else holds it. *)
+PROCEDURE Surrender(VAR value: BYTES): BYTES;
+VAR result, none: BYTES;
+BEGIN result := value; value := none
+RETURN result
+END Surrender;
+
+PROCEDURE Encoded*(text: STRING): BYTES;
+VAR block: ARRAY Block OF BYTE; i, used: INTEGER; piece, result: BYTES;
+BEGIN
+  FOR i := 0 TO LEN(text) - 1 DO
+    IF text[i] < 80X THEN block[used] := ORD(text[i]); INC(used) ELSE ASSERT(U.Encode(block, used, ORD(text[i])) = U.Ok) END;
+    IF (used > Block - 4) OR (i = LEN(text) - 1) THEN ASSERT(Managed.Freeze(block, used, piece) = Managed.Ok); result := Surrender(result) + piece; used := 0 END
+  END
+RETURN result
+END Encoded;
+
+PROCEDURE Release(VAR value: STRING): STRING;
+VAR result, none: STRING;
+BEGIN result := value; value := none
+RETURN result
+END Release;
+
+(* count characters of text from start on, which text has, and no NUL among them. *)
+PROCEDURE Take(text: STRING; start, count: INTEGER; isSmall: BOOLEAN): STRING;
+VAR block: ARRAY Usual + 1 OF CHAR; i, n: INTEGER; result: STRING;
+BEGIN
+  WHILE count > 0 DO
+    n := count; IF n > Usual THEN n := Usual END;
+    FOR i := 0 TO n - 1 DO block[i] := text[start + i]; IF isSmall & (block[i] >= "A") & (block[i] <= "Z") THEN block[i] := CHR(ORD(block[i]) + 32) END END;   (* LIMITS.md#fixed-by-the-standards *)
+    block[n] := 0X; IF LEN(result) = 0 THEN result := STR(block) ELSE result := Release(result) + STR(block) END;
+    INC(start, n); DEC(count, n)
+  END
+RETURN result
+END Take;
+
+PROCEDURE Piece*(text: STRING; start, count: INTEGER): STRING;
+RETURN Take(text, start, count, FALSE)
+END Piece;
+
+(* The letters A to Z as small ones. *)
+PROCEDURE Small*(text: STRING): STRING;
+RETURN Take(text, 0, LEN(text), TRUE)
+END Small;
+END HTTP.Internal.Flat.

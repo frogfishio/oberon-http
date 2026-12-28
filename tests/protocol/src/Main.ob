@@ -1,0 +1,598 @@
+MODULE Main;
+(* The two protocol modules against tables. Each input is cut in two at every place, and into single bytes, and must
+   mean the same each time. *)
+IMPORT C := HTTP.ClientProtocol, S := HTTP.ServerProtocol, M := HTTP.Message, Bytes, Text;
+
+CONST
+  Fine = "HTTP/1.1 200 OK\r\n"; Five = "Content-Length: 5\r\n"; Pieces = "Transfer-Encoding: chunked\r\n";
+  Get = "GET / HTTP/1.1\r\nHost: a.example\r\n"; Post = "POST / HTTP/1.1\r\nHost: a.example\r\n";
+  Date = "Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n";
+
+VAR
+  c: C.Session; s: S.Session; answer: M.Answer; request: M.Request; none: M.Headers;
+  wire: ARRAY 200000 OF BYTE; wireSize: INTEGER; hosts, origins, why: STRING; maxHead: INTEGER;
+
+(* ---- Both sides ---- *)
+
+PROCEDURE Load(text: STRING);
+VAR i: INTEGER;
+BEGIN wireSize := LEN(text); FOR i := 0 TO wireSize - 1 DO wire[i] := ORD(text[i]) END
+END Load;
+
+PROCEDURE B(text: STRING): BYTES;
+RETURN Text.Encode(text)
+END B;
+
+
+PROCEDURE Many(text: STRING; count: INTEGER): STRING;
+VAR result: STRING;
+BEGIN ASSERT(Text.Repeat(text, count, result))
+RETURN result
+END Many;
+
+PROCEDURE Piece(from, count: INTEGER): STRING;
+VAR part: Bytes.Range; text: STRING; at: INTEGER;
+BEGIN part.start := from; part.count := count; ASSERT(Text.DecodeField(wire, part, text, at) = 0)
+RETURN text
+END Piece;
+
+(* ---- The client ---- *)
+
+(* The bytes of wire from..to, step at a time. body gets what belongs to the body. *)
+PROCEDURE FeedClient(from, to, step: INTEGER; VAR body: STRING);
+VAR n, used: INTEGER; part: Bytes.Range;
+BEGIN
+  WHILE from < to DO
+    n := step; IF n > to - from THEN n := to - from END;
+    C.Feed(c, wire, from, n, used, part); ASSERT((used > 0) & (used <= n)); IF part.count > 0 THEN body := body + Piece(part.start, part.count) END; INC(from, used)
+  END
+END FeedClient;
+
+PROCEDURE Order(method, target: STRING; maxBody: INTEGER): INTEGER;
+VAR ask: C.Request;
+BEGIN ask.method := method; ask.host := "a.example"; ask.target := target; ask.maxBody := maxBody
+RETURN C.Ask(c, ask)
+END Order;
+
+(* What the client says, taken step bytes at a time. *)
+PROCEDURE Says(step: INTEGER): STRING;
+VAR block: ARRAY 50 OF BYTE; n, i: INTEGER; text: STRING;
+BEGIN
+  WHILE C.Step(c) = C.Sending DO C.Output(c, block, n); ASSERT(n > 0); IF n > step THEN n := step END; FOR i := 0 TO n - 1 DO text := text + STR(CHR(block[i])) END; C.Sent(c, n) END
+RETURN text
+END Says;
+
+PROCEDURE Outcome(body: STRING): STRING;
+VAR text: STRING;
+BEGIN
+  IF C.IsAsking(c) THEN text := "asking" ELSE text := Text.FromInt(C.Status(c)) END;
+  IF C.GetAnswer(c, answer) = C.Ok THEN text := text + " " + Text.FromInt(answer.code) + " " + body; IF answer.mayBeCut THEN text := text + " ?" END END;
+  IF C.Step(c) = C.Over THEN text := text + " over" END
+RETURN text
+END Outcome;
+
+(* The status, the code and the body after this answer to method, and " ?" if it may be cut. *)
+PROCEDURE Answered(method, input: STRING; maxBody: INTEGER; isEnded: BOOLEAN): STRING;
+VAR cut, i, last: INTEGER; first, body: STRING;
+BEGIN
+  Load(input); last := wireSize; IF last > 2000 THEN last := 1 END;
+  FOR cut := 0 TO last DO
+    C.Open(c); ASSERT(Order(method, "/", maxBody) = C.Ok); body := Says(50); body := "";
+    IF cut = 0 THEN i := 1 ELSE i := wireSize END;
+    FeedClient(0, cut, i, body); FeedClient(cut, wireSize, i, body); IF isEnded THEN C.Ended(c) END;
+    body := Outcome(body); IF cut = 0 THEN first := body ELSE ASSERT(body = first) END
+  END
+RETURN first
+END Answered;
+
+PROCEDURE Got(input: STRING): STRING;
+RETURN Answered("GET", input, 10, FALSE)
+END Got;
+
+PROCEDURE GotAll(input: STRING): STRING;
+RETURN Answered("GET", input, 10, TRUE)
+END GotAll;
+
+PROCEDURE CheckAnswers;
+BEGIN
+  ASSERT(Got(Fine + Five + "\r\nhello") = "0 200 hello"); ASSERT(Got(Fine + "content-length:\t0 \r\n\r\n") = "0 200 "); ASSERT(Got(Fine + Pieces + "\r\n3\r\nhel\r\n2;x=\"\\\"\"\r\nlo\r\n0\r\nX-Sum: 1\r\n\r\n") = "0 200 hello");
+  ASSERT(Got("HTTP/1.1 404\r\n" + Five + "\r\nhello") = "0 404 hello"); ASSERT(answer.reason = ""); ASSERT(Got("HTTP/1.1 404 Not Here\r\n" + Five + "X: a, b\r\nx: c\r\n\r\nhello") = "0 404 hello"); ASSERT((answer.reason = "Not Here") & (M.Count(answer.headers) = 3));
+  ASSERT(Got(Fine + Five + "Connection: Close\r\n\r\nhello") = "0 200 hello over"); ASSERT(Got("HTTP/1.0 200 OK\r\n" + Five + "\r\nhello") = "0 200 hello over"); ASSERT(Got(Fine + "Upgrade: h2,h2c\r\nConnection: Upgrade\r\nHost: a\r\nHost: b\r\n" + Five + "\r\nhello") = "0 200 hello");
+  (* Not all of it. *)
+  ASSERT(Got(Fine + Five + "\r\nhell") = "asking 200 hell"); ASSERT(GotAll(Fine + Five + "\r\nhell") = "17 200 hell over"); ASSERT(GotAll(Fine + Pieces + "\r\n5\r\nhello\r\n0\r\n") = "17 200 hello over"); ASSERT(GotAll(Fine) = "17 over"); ASSERT(GotAll("") = "17 over");
+  (* Nothing says how long it is. *)
+  ASSERT(Got(Fine + "\r\nhello") = "asking 200 hello ?"); ASSERT(GotAll(Fine + "\r\nhello") = "0 200 hello ? over"); ASSERT(GotAll(Fine + "\r\n") = "0 200  ? over"); ASSERT(Got(Fine + "\r\nhello worl") = "asking 200 hello worl ?");
+  (* No body, whatever is announced. *)
+  ASSERT(Answered("HEAD", Fine + "Content-Length: 5000\r\n\r\n", 10, FALSE) = "0 200 "); ASSERT(Answered("HEAD", Fine + Pieces + "\r\n", 10, FALSE) = "0 200 "); ASSERT(Answered("HEAD", Fine + "\r\n", 10, FALSE) = "0 200 ");
+  ASSERT(Got("HTTP/1.1 304 Not Modified\r\n" + Five + "\r\n") = "0 304 "); ASSERT(Got("HTTP/1.1 204 No Content\r\n\r\n") = "0 204 "); ASSERT(Got("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n") = "0 204 "); ASSERT(Got("HTTP/1.1 204 No Content\r\n" + Five + "\r\n") = "0 204  over"); ASSERT(Got("HTTP/1.1 204 No Content\r\n" + Pieces + "\r\n") = "0 204  over");
+  (* Before the answer. *)
+  ASSERT(Got("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\n" + Fine + Five + "\r\nhello") = "0 200 hello"); ASSERT(M.Count(answer.headers) = 1);
+  (* Their number does not matter, only their bytes: together as many as one head may have. The real head has as many of its own. *)
+  ASSERT(Got(Many("HTTP/1.1 102 Processing\r\n\r\n", 1200) + Fine + Five + "\r\nhello") = "0 200 hello");
+  ASSERT(Got(Many("HTTP/1.1 100 \r\n\r\n", 3855) + Fine + Five + "X: " + Many("x", 60000) + "\r\n\r\nhello") = "0 200 hello");
+  ASSERT(Got(Many("HTTP/1.1 100 \r\n\r\n", 3856) + Fine + Five + "\r\nhello") = "3 over");
+  ASSERT(Got("HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n") = "18 over");
+  ASSERT(Got("HTTP/1.1 100 Continue\r\n" + Five + "\r\nhello") = "18 over");
+  ASSERT(Got("HTTP/1.1 100 Continue\r\n" + Pieces + "\r\n0\r\n\r\n") = "18 over")
+END CheckAnswers;
+
+(* What two readers could understand in two ways is not understood at all. *)
+PROCEDURE CheckAmbiguous;
+BEGIN
+  ASSERT(Got(Fine + Five + Pieces + "\r\n0\r\n\r\n") = "18 over");
+  ASSERT(Got(Fine + Pieces + Five + "\r\n0\r\n\r\n") = "18 over");
+  ASSERT(Got(Fine + Five + Five + "\r\nhello") = "18 over");
+  ASSERT(Got(Fine + Five + "Content-Length: 6\r\n\r\nhello!") = "18 over");
+  ASSERT(Got(Fine + "Content-Length: 5, 5\r\n\r\nhello") = "18 over");
+  ASSERT(Got(Fine + "Content-Length: +5\r\n\r\nhello") = "18 over");
+  ASSERT(Got(Fine + "Content-Length: 0x5\r\n\r\nhello") = "18 over");
+  ASSERT(Got(Fine + "Content-Length: 5 5\r\n\r\nhello") = "18 over");
+  ASSERT(Got(Fine + "Content-Length: \r\n\r\nhello") = "18 over");
+  ASSERT(Got(Fine + "Content-Length: -5\r\n\r\nhello") = "18 over");
+  ASSERT(Got(Fine + Pieces + Pieces + "\r\n0\r\n\r\n") = "18 over");
+  ASSERT(Got(Fine + "Transfer-Encoding: gzip, chunked\r\n\r\n") = "2 over");
+  ASSERT(Got(Fine + "Transfer-Encoding: xchunked\r\n\r\n") = "2 over");
+  ASSERT(Got(Fine + "Transfer-Encoding: \r\n\r\n") = "18 over");
+  ASSERT(Got("HTTP/1.0 200 OK\r\n" + Pieces + "\r\n0\r\n\r\n") = "18 over");
+  ASSERT(Got(Fine + "Content-Length : 5\r\n\r\nhello") = "18 over");
+  ASSERT(Got(Fine + " Content-Length: 5\r\n\r\nhello") = "18 over");
+  ASSERT(Got(Fine + "X: a\r\n b\r\n" + Five + "\r\nhello") = "18 over");
+  ASSERT(Got(Fine + "X\u{B}: a\r\n\r\n") = "18 over");
+  (* Line ends. *)
+  ASSERT(Got("HTTP/1.1 200 OK\n" + Five + "\r\nhello") = "18 over");
+  ASSERT(Got(Fine + "Content-Length: 5\n\r\nhello") = "18 over");
+  ASSERT(Got(Fine + "X: a\rY: b\r\n\r\n") = "18 over");
+  ASSERT(Got(Fine + Five + "\n") = "18 over");
+  ASSERT(Got(Fine + "X: a\u{0}\r\n\r\n") = "18 over");
+  ASSERT(Got(Fine + "X: a\u{1}\r\n\r\n") = "18 over");
+  ASSERT(Got("\r\n" + Fine + "\r\n") = "18 over");
+  (* Chunks. *)
+  ASSERT(Got(Fine + Pieces + "\r\n5\nhello\r\n0\r\n\r\n") = "18 200  over");
+  ASSERT(Got(Fine + Pieces + "\r\n5\r\nhello!\r\n0\r\n\r\n") = "18 200 hello over");
+  ASSERT(Got(Fine + Pieces + "\r\n5\r\nhello\n0\r\n\r\n") = "18 200 hello over");
+  ASSERT(Got(Fine + Pieces + "\r\n\r\n") = "18 200  over");
+  ASSERT(Got(Fine + Pieces + "\r\n0x5\r\n") = "18 200  over");
+  ASSERT(Got(Fine + Pieces + "\r\n-5\r\n") = "18 200  over");
+  ASSERT(Got(Fine + Pieces + "\r\n5 \r\n") = "18 200  over"); ASSERT(Got(Fine + Pieces + "\r\n5;\r\n") = "18 200  over"); ASSERT(Got(Fine + Pieces + "\r\n5;a=\"\r\n") = "18 200  over"); ASSERT(Got(Fine + Pieces + "\r\n0\r\nContent-Length: 5\r\n\r\n") = "18 200  over"); ASSERT(Got(Fine + Pieces + "\r\n0\r\nTransfer-Encoding: x\r\n\r\n") = "18 200  over"); ASSERT(Got(Fine + Pieces + "\r\n0\r\nX\r\n\r\n") = "18 200  over");
+  ASSERT(Got(Fine + Pieces + "\r\n5\r\nhelloX\n0\r\n\r\n") = "18 200 hello over");
+  ASSERT(Got(Fine + Pieces + "\r\n5\r\nhello\rX0\r\n\r\n") = "18 200 hello over");
+  ASSERT(Got("HTTP/2 200 OK\r\n\r\n") = "18 over"); ASSERT(Got("HTTP/1.1  200 OK\r\n\r\n") = "18 over"); ASSERT(Got("HTTP/1.1 99 OK\r\n\r\n") = "18 over"); ASSERT(Got("HTTP/1.1 600 OK\r\n\r\n") = "18 over"); ASSERT(Got("HTTP/1.1 2000\r\n\r\n") = "18 over"); ASSERT(Got("<html>") = "asking"); ASSERT(Got("<html>\r\n") = "18 over");
+  ASSERT(Got(Fine + "Connection: close, content-length\r\n" + Five + "\r\nhello") = "18 over")
+END CheckAmbiguous;
+
+PROCEDURE CheckAnswerLimits;
+BEGIN
+  ASSERT(Got(Fine + "Content-Length: 10\r\n\r\n0123456789") = "0 200 0123456789"); ASSERT(Got(Fine + "Content-Length: 11\r\n\r\n") = "3 200  over"); ASSERT(Got(Fine + "Content-Length: 99999999999999999999999\r\n\r\n") = "3 over"); ASSERT(Got(Fine + "Content-Length: 9223372036854775807\r\n\r\n") = "3 200  over");
+  ASSERT(Got(Fine + Pieces + "\r\nA\r\n0123456789\r\n0\r\n\r\n") = "0 200 0123456789"); ASSERT(Got(Fine + Pieces + "\r\nB\r\n") = "3 200  over"); ASSERT(Got(Fine + Pieces + "\r\n9\r\n012345678\r\n2\r\n") = "3 200 012345678 over"); ASSERT(Got(Fine + Pieces + "\r\nFFFFFFFFFFFFFFFFF\r\n") = "3 200  over"); ASSERT(Got(Fine + Pieces + "\r\n8000000000000000\r\n") = "3 200  over");
+  ASSERT(GotAll(Fine + "\r\n0123456789") = "0 200 0123456789 ? over"); Load(Fine + "\r\n0123456789a"); C.Open(c); ASSERT(Order("GET", "/", 10) = C.Ok); ASSERT(LEN(Says(50)) > 0); answer.reason := ""; FeedClient(0, wireSize, 1, answer.reason); ASSERT((answer.reason = "0123456789") & (C.Status(c) = C.TooLarge) & (C.Step(c) = C.Over));
+  ASSERT(Got(Fine + Many("A: b\r\n", 10916) + Five + "\r\nhello") = "0 200 hello"); ASSERT(Got(Fine + Many("A: b\r\n", 10917) + Five + "\r\nhello") = "3 over");
+  ASSERT(Got(Fine + "X: " + Many("a", 65536 - 17 - 19 - 7) + "\r\n" + Five + "\r\nhello") = "0 200 hello"); ASSERT(Got(Fine + "X: " + Many("a", 65537 - 17 - 19 - 7) + "\r\n" + Five + "\r\nhello") = "3 over"); ASSERT(Got(Fine + Pieces + "\r\n5;" + Many("a", 65534) + "\r\nhello\r\n0\r\n\r\n") = "0 200 hello"); ASSERT(Got(Fine + Pieces + "\r\n5;" + Many("a", 65536) + "\r\nhello\r\n0\r\n\r\n") = "3 200  over")
+END CheckAnswerLimits;
+
+PROCEDURE Ask(method, host, target: STRING): INTEGER;
+VAR ask: C.Request;
+BEGIN C.Open(c); ask.method := method; ask.host := host; ask.target := target
+RETURN C.Ask(c, ask)
+END Ask;
+
+PROCEDURE CheckAsking;
+VAR ask: C.Request; step: INTEGER;
+BEGIN
+  FOR step := 1 TO 50 DO
+    C.Open(c); ask.headers := none; ask.body := B(""); ask.method := "GET"; ask.host := "[::1]:8080"; ask.target := "/a%20b?day=1"; ASSERT(M.Add(ask.headers, "Accept", "text/plain, */*") = M.Ok); ASSERT(C.Ask(c, ask) = C.Ok); ASSERT(C.Ask(c, ask) = C.InvalidState);
+    ASSERT(Says(step) = "GET /a%20b?day=1 HTTP/1.1\r\nHost: [::1]:8080\r\nAccept: text/plain, */*\r\n\r\n"); ASSERT(C.Step(c) = C.Waiting);
+    C.Open(c); ask.method := "POST"; ask.host := "a.example"; ask.target := "/"; ask.headers := none; ask.body := B("a\r\n.."); ASSERT(C.Ask(c, ask) = C.Ok); ASSERT(Says(step) = "POST / HTTP/1.1\r\nHost: a.example\r\nContent-Length: 5\r\n\r\na\r\n..")
+  END;
+  ASSERT(Ask("PUT", "a", "/") = C.Ok); ASSERT(Says(50) = "PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n"); ASSERT(Ask("DELETE", "a", "/") = C.Ok); ASSERT(Says(50) = "DELETE / HTTP/1.1\r\nHost: a\r\n\r\n"); ASSERT(Ask("OPTIONS", "a", "*") = C.Ok);
+  (* Nothing in a request can end a line or begin another one. *)
+  ASSERT(Ask("GET / HTTP/1.1\r\nX:", "a", "/") = C.InvalidRange); ASSERT(Ask("", "a", "/") = C.InvalidRange); ASSERT(Ask("GET\u{0}", "a", "/") = C.InvalidRange); ASSERT(Ask("CONNECT", "a", "/") = C.Unsupported);
+  ASSERT(Ask("GET", "a", "/ HTTP/1.1\r\nX: 1") = C.InvalidUrl); ASSERT(Ask("GET", "a", "/a b") = C.InvalidUrl); ASSERT(Ask("GET", "a", "/a\nb") = C.InvalidUrl); ASSERT(Ask("GET", "a", "/\u{10A}") = C.InvalidUrl); ASSERT(Ask("GET", "a", "/%2") = C.InvalidUrl); ASSERT(Ask("GET", "a", "") = C.InvalidUrl); ASSERT(Ask("GET", "a", "*") = C.InvalidUrl); ASSERT(Ask("GET", "a", "http://b/") = C.InvalidUrl); ASSERT(Ask("GET", "a", "/#x") = C.InvalidUrl); ASSERT(Ask("GET", "a", "/" + Many("a", 70000)) = C.TooLarge);
+  ASSERT(Ask("GET", "a\r\nX: 1", "/") = C.InvalidUrl); ASSERT(Ask("GET", "", "/") = C.InvalidUrl); ASSERT(Ask("GET", "user@a", "/") = C.InvalidUrl); ASSERT(Ask("GET", "a b", "/") = C.InvalidUrl); ASSERT(Ask("GET", "a:99999", "/") = C.InvalidUrl); ASSERT(Ask("GET", "\u{161}", "/") = C.InvalidUrl);
+  ASSERT(C.Step(c) = C.Ready)
+END CheckAsking;
+
+(* One connection from request to request, and its end. *)
+PROCEDURE CheckReuse;
+VAR body: STRING;
+BEGIN
+  Load(Fine + Five + "\r\nhello"); C.Open(c);
+  ASSERT(Order("GET", "/", 10) = C.Ok); ASSERT(LEN(Says(50)) > 0); FeedClient(0, wireSize, 7, body); ASSERT((C.Step(c) = C.Ready) & (C.Status(c) = C.Ok) & (body = "hello"));
+  ASSERT(Order("POST", "/", 10) = C.Ok); ASSERT(~C.HasAnswer(c)); ASSERT(LEN(Says(50)) > 0); body := ""; FeedClient(0, wireSize, 9, body); ASSERT((C.Step(c) = C.Ready) & (body = "hello"));
+  (* The server closed it before the third request came. *)
+  ASSERT(Order("GET", "/", 10) = C.Ok); ASSERT(LEN(Says(50)) > 0); C.Ended(c); ASSERT((C.Status(c) = C.Lost) & C.MayRepeat(c) & (C.Step(c) = C.Over)); ASSERT(Order("GET", "/", 10) = C.InvalidState);
+  (* Not on a new connection, not after a byte of an answer, not when the time was over, and never what may change something. *)
+  C.Open(c); ASSERT(Order("GET", "/", 10) = C.Ok); ASSERT(LEN(Says(50)) > 0); C.Ended(c); ASSERT((C.Status(c) = C.Lost) & ~C.MayRepeat(c));
+  C.Open(c); ASSERT(Order("GET", "/", 10) = C.Ok); body := Says(50); FeedClient(0, wireSize, 9, body); ASSERT(Order("GET", "/", 10) = C.Ok); body := Says(50); FeedClient(0, 1, 1, body); C.Ended(c); ASSERT((C.Status(c) = C.Lost) & ~C.MayRepeat(c));
+  C.Open(c); ASSERT(Order("GET", "/", 10) = C.Ok); body := Says(50); FeedClient(0, wireSize, 9, body); ASSERT(Order("GET", "/", 10) = C.Ok); body := Says(50); C.Stop(c, C.TimedOut); ASSERT((C.Status(c) = C.TimedOut) & ~C.MayRepeat(c));
+  C.Open(c);
+  ASSERT(Order("GET", "/", 10) = C.Ok); body := Says(50); FeedClient(0, wireSize, 9, body);
+  ASSERT(Order("POST", "/", 10) = C.Ok); body := Says(50); C.Ended(c);
+  ASSERT((C.Status(c) = C.OutcomeUnknown) & ~C.MayRepeat(c));
+  (* From its first byte on, nobody knows what a POST did. *)
+  C.Open(c); ASSERT(Order("POST", "/", 10) = C.Ok); C.Stop(c, C.TimedOut); ASSERT(C.Status(c) = C.TimedOut); C.Open(c); ASSERT(Order("POST", "/", 10) = C.Ok); C.Sent(c, 1); C.Stop(c, C.TimedOut); ASSERT(C.Status(c) = C.OutcomeUnknown);
+  ASSERT(Answered("POST", "HTTP/1.1 500 x\r\n" + Five + "\r\nhe", 10, TRUE) = "17 500 he over"); ASSERT(Answered("POST", "nonsense\r\n", 10, FALSE) = "11 over"); ASSERT(Answered("DELETE", "", 10, TRUE) = "11 over");
+  (* What nobody asked for. *)
+  Load(Fine + Five + "\r\nhello" + Fine); C.Open(c); ASSERT(Order("GET", "/", 10) = C.Ok); body := Says(50); body := ""; FeedClient(0, wireSize, wireSize, body); ASSERT((body = "hello") & (C.Status(c) = C.Ok) & (C.Step(c) = C.Over));
+  C.Open(c); FeedClient(0, 1, 1, body); ASSERT(C.Step(c) = C.Over); C.Open(c); ASSERT(Order("GET", "/", 10) = C.Ok); FeedClient(0, wireSize, 9, body); ASSERT((C.Status(c) = C.Corrupt) & (C.Step(c) = C.Over) & ~C.HasAnswer(c));
+  (* The answer may come before the request is out. The rest of the request stays here. *)
+  Load("HTTP/1.1 413 No\r\n" + Five + "\r\nhello"); C.Open(c); ASSERT(Order("POST", "/", 10) = C.Ok); C.Sent(c, 10); body := ""; FeedClient(0, wireSize, 9, body); ASSERT((body = "hello") & (C.Status(c) = C.Ok) & (C.Step(c) = C.Over));
+  C.Open(c); C.Ended(c); ASSERT(C.Step(c) = C.Over)
+END CheckReuse;
+
+(* ---- The server ---- *)
+
+(* From wire, step at a time, until all is taken or the rest has to wait. Gives where it stopped. *)
+PROCEDURE FeedServer(from, to, step: INTEGER; VAR body: STRING): INTEGER;
+VAR n, used: INTEGER; part: Bytes.Range;
+BEGIN
+  used := 1;
+  WHILE (from < to) & (used > 0) DO
+    n := step; IF n > to - from THEN n := to - from END;
+    S.Feed(s, wire, from, n, used, part); ASSERT(used <= n); IF part.count > 0 THEN body := body + Piece(part.start, part.count) END; INC(from, used)
+  END
+RETURN from
+END FeedServer;
+
+PROCEDURE Hears(step: INTEGER): STRING;
+VAR block: ARRAY 50 OF BYTE; n, i: INTEGER; text: STRING;
+BEGIN
+  WHILE S.Step(s) = S.Sending DO S.Output(s, block, n); ASSERT(n > 0); IF n > step THEN n := step END; FOR i := 0 TO n - 1 DO text := text + STR(CHR(block[i])) END; S.Sent(s, n) END
+RETURN text
+END Hears;
+
+PROCEDURE OpenServer;
+VAR setup: S.Setup;
+BEGIN setup.maxBody := 10; setup.hosts := hosts; setup.origins := origins; setup.maxHead := maxHead; ASSERT(S.Open(s, setup) = S.Ok)
+END OpenServer;
+
+(* The method, the path and the body of this request, or the code of its refusal. *)
+PROCEDURE Asked(input: STRING): STRING;
+VAR cut, i, last, at: INTEGER; first, body: STRING;
+BEGIN
+  Load(input); last := wireSize; IF last > 2000 THEN last := 1 END;
+  FOR cut := 0 TO last DO
+    OpenServer; body := ""; IF cut = 0 THEN i := 1 ELSE i := wireSize END;
+    at := FeedServer(0, cut, i, body); at := FeedServer(at, wireSize, i, body);
+    IF S.RefusedWith(s) > 0 THEN ASSERT(S.Step(s) = S.Sending); body := Text.FromInt(S.RefusedWith(s)); why := S.WhyRefused(s); ASSERT(Text.StartsWith(Hears(50), "HTTP/1.1 " + body)); ASSERT(S.Step(s) = S.Over)
+    ELSIF S.Step(s) = S.Ready THEN ASSERT(S.GetRequest(s, request) = S.Ok); body := request.method + " " + request.path + " " + body
+    ELSE body := "waiting" END;
+    IF cut = 0 THEN first := body ELSE ASSERT(body = first) END
+  END
+RETURN first
+END Asked;
+
+PROCEDURE PathOf(target: STRING): STRING;
+RETURN Asked("GET " + target + " HTTP/1.1\r\nHost: a\r\n\r\n")
+END PathOf;
+
+PROCEDURE CheckRequests;
+VAR value: STRING;
+BEGIN
+  ASSERT(Asked(Get + "\r\n") = "GET / "); ASSERT(Asked(Post + Five + "\r\nhello") = "POST / hello"); ASSERT(Asked(Post + Pieces + "\r\n5\r\nhello\r\n0\r\n\r\n") = "POST / hello"); ASSERT(Asked(Post + Five + "\r\nhell") = "waiting"); ASSERT(Asked("") = "waiting"); ASSERT(Asked("\r\n" + Get + "\r\n") = "GET / "); ASSERT(Asked("\r\n") = "waiting"); ASSERT(Asked("OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n") = "OPTIONS * ");
+  ASSERT(PathOf("/tide%20north") = "GET /tide north "); ASSERT(PathOf("/caf%C3%A9?x=%2F") = "GET /caf\u{E9} "); ASSERT(request.target = "/caf%C3%A9?x=%2F"); ASSERT(PathOf("/a//b/") = "GET /a//b/ "); ASSERT(PathOf("/a+b") = "GET /a+b "); ASSERT(PathOf("/%252F") = "GET /%2F ");
+  ASSERT(PathOf("/a/./b/../c") = "GET /a/c "); ASSERT(PathOf("/a/%2e%2E/b") = "GET /b "); ASSERT(PathOf("/a/..") = "GET / "); ASSERT(PathOf("/a/.") = "GET /a/ "); ASSERT(PathOf("/a/b/..") = "GET /a/ "); ASSERT(PathOf("/.a/..b/...") = "GET /.a/..b/... "); ASSERT(PathOf("//..") = "GET / ");
+  (* Never seen by the program. *)
+  ASSERT(PathOf("/..") = "400"); ASSERT(PathOf(Many("/ab", 100) + Many("/..", 99) + "/c") = "GET /ab/c "); ASSERT(PathOf("/%C3%A9/./" + Many("ab/", 200) + "..") = "GET /\u{E9}/" + Many("ab/", 199) + " "); ASSERT(PathOf(Many("/a", 127) + "/.") = "GET " + Many("/a", 127) + "/ "); ASSERT(PathOf(Many("/a", 126) + "/./b") = "GET " + Many("/a", 126) + "/b "); ASSERT(PathOf("//./a//..") = "GET //a/ ");
+  ASSERT(PathOf("/../a") = "400");
+  ASSERT(PathOf("/%C3%A9%2Fb") = "400"); ASSERT(PathOf("/%C3%A9%5Cb") = "400"); ASSERT(PathOf("/%C3%A9/%2e%2e/%7E%7F") = "GET /~\u{7F} "); ASSERT(PathOf("/%4") = "400"); ASSERT(PathOf("/%4g") = "400"); ASSERT(PathOf("/%g4") = "400"); ASSERT(PathOf("/%C3") = "400"); ASSERT(PathOf("/%0a%2A%3f") = "GET /\n*? "); ASSERT(PathOf("/a?b=%C3%A9+c%2f") = "GET /a "); ASSERT(PathOf("/a?b=%4") = "400"); ASSERT(PathOf(Many("/%41", 200)) = "GET " + Many("/A", 200) + " ");
+  ASSERT(PathOf("/a/../../b") = "400");
+  ASSERT(PathOf("/%2e%2e/a") = "400");
+  ASSERT(PathOf("/a/%2E./.%2e/b") = "400");
+  ASSERT(PathOf("/a%2Fb") = "400");
+  ASSERT(PathOf("/a%2fb") = "400");
+  ASSERT(PathOf("/a%5Cb") = "400");
+  ASSERT(PathOf("/a%00") = "400");
+  ASSERT(PathOf("/%C3") = "400");
+  ASSERT(PathOf("/%C0%AF") = "400");
+  ASSERT(PathOf("/%zz") = "400");
+  ASSERT(PathOf("/a\\b") = "400");
+  ASSERT(PathOf("/?a=%FF") = "400");
+  ASSERT(PathOf("a") = "400");
+  ASSERT(PathOf("/find?day=1&place=a+b%26c&day=2&flag&&=x&%64ay=3") = "GET /find ");
+  ASSERT(M.Query(request, "day", value)); ASSERT(value = "1"); ASSERT(M.Query(request, "place", value)); ASSERT(value = "a b&c"); ASSERT(M.Query(request, "flag", value)); ASSERT(value = ""); ASSERT(M.Query(request, "", value)); ASSERT(value = "x"); value := "kept"; ASSERT(~M.Query(request, "Day", value)); ASSERT(value = "kept");
+  ASSERT(PathOf("/find?%64ay=3") = "GET /find "); ASSERT(M.Query(request, "day", value)); ASSERT(value = "3"); ASSERT(PathOf("/?") = "GET / "); ASSERT(~M.Query(request, "", value)); ASSERT(PathOf("/") = "GET / "); ASSERT(~M.Query(request, "", value));
+  ASSERT(Asked(Get + "X-Name: caf\u{E9}\r\n\r\n") = "GET / "); ASSERT(M.Find(request.headers, "x-name", value)); ASSERT(value = "caf\u{E9}")
+END CheckRequests;
+
+PROCEDURE CheckRefusals;
+BEGIN
+  ASSERT(Asked(Post + Five + Pieces + "\r\n0\r\n\r\n") = "400"); ASSERT(Asked(Post + Pieces + Five + "\r\n0\r\n\r\n") = "400"); ASSERT(Asked(Post + Five + Five + "\r\nhello") = "400"); ASSERT(Asked(Post + "Content-Length: 5,5\r\n\r\nhello") = "400"); ASSERT(Asked(Post + "Content-Length: +5\r\n\r\nhello") = "400");
+  ASSERT(Asked(Post + "Transfer-Encoding: gzip, chunked\r\n\r\n") = "501"); ASSERT(Asked(Post + "Transfer-Encoding: identity\r\n\r\n") = "501"); ASSERT(Asked(Post + "Transfer-Encoding : chunked\r\n\r\n") = "400"); ASSERT(Asked(Post + "X: a\r\n Transfer-Encoding: chunked\r\n\r\n") = "400"); ASSERT(Asked(Post + "Connection: Transfer-Encoding\r\n" + Pieces + "\r\n") = "400");
+  ASSERT(Asked("GET / HTTP/1.1\nHost: a\r\n\r\n") = "400"); ASSERT(Asked("GET / HTTP/1.1\r\nHost: a\n\r\n") = "400"); ASSERT(Asked(Get + "\n") = "400"); ASSERT(Asked(Get + "X: a\rb\r\n\r\n") = "400"); ASSERT(Asked(Get + "X: \u{0}\r\n\r\n") = "400"); ASSERT(Asked(Post + Pieces + "\r\n5\nhello\r\n0\r\n\r\n") = "400"); ASSERT(Asked(Post + Pieces + "\r\n5\r\nhelloX0\r\n\r\n") = "400"); ASSERT(Asked(Post + Pieces + "\r\n0\r\nContent-Length: 1\r\n\r\n") = "400");
+  ASSERT(Asked("GET / HTTP/1.1\r\n\r\n") = "400");
+  ASSERT(Asked(Get + "Host: b\r\n\r\n") = "400");
+  ASSERT(Asked("GET / HTTP/1.1\r\nHost: a/b\r\n\r\n") = "400");
+  ASSERT(Asked("GET / HTTP/1.1\r\nHost:\r\n\r\n") = "400");
+  ASSERT(Asked("GET  / HTTP/1.1\r\n") = "400");
+  ASSERT(Asked("GET /\r\n") = "400");
+  ASSERT(Asked("\r\n\r\n") = "400"); ASSERT(Asked("\r\n\r\n" + Get + "\r\n") = "400"); ASSERT(Asked("\n" + Get + "\r\n") = "400"); ASSERT(Asked("\r" + Get + "\r\n") = "400"); ASSERT(Asked(" \r\n" + Get + "\r\n") = "400");  (* more than an empty line *)
+  ASSERT(Asked("GET / HTTP/1.2\r\n") = "505"); ASSERT(Asked("GET / HTTP/0.9\r\n") = "505"); ASSERT(Asked("GET / HTTP/2.0\r\n") = "505"); ASSERT(Asked("CONNECT a:1 HTTP/1.1\r\n") = "501");
+  ASSERT(Asked(Post + "Content-Length: 11\r\n\r\n") = "413"); ASSERT(Asked(Post + "Content-Length: 99999999999999999999\r\n\r\n") = "413"); ASSERT(Asked(Post + Pieces + "\r\nB\r\n") = "413"); ASSERT(Asked(Post + Pieces + "\r\n9\r\n012345678\r\n2\r\n") = "413");
+  ASSERT(Asked("GET /" + Many("a", 17000) + " HTTP/1.1\r\n") = "414");
+  ASSERT(Asked(Get + "X: " + Many("a", 17000) + "\r\n\r\n") = "431");
+  ASSERT(Asked(Get + Many("A: b\r\n", 3000) + "\r\n") = "431");
+  ASSERT(Asked(Get + Many("A: b\r\n", 2000) + "\r\n") = "GET / ");
+  ASSERT(Asked(Get + Many("X: " + Many("a", 3000) + "\r\n", 6) + "\r\n") = "431");
+  ASSERT(Asked(Get + "Expect: 200-ok\r\n\r\n") = "417");
+  (* A page from elsewhere whose name was made to point here. *)
+  hosts := "localhost:8080 127.0.0.1:8080 [::1]:8080 tide.example"; ASSERT(Asked("GET / HTTP/1.1\r\nHost: LocalHost:8080\r\n\r\n") = "GET / "); ASSERT(Asked("GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n") = "GET / "); ASSERT(Asked("GET / HTTP/1.1\r\nHost: tide.example:99\r\n\r\n") = "GET / "); ASSERT(Asked("GET / HTTP/1.1\r\nHost: tide.example\r\n\r\n") = "GET / ");
+  ASSERT(Asked(Get + "\r\n") = "421");  (* an unknown name *)
+  ASSERT(Asked("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") = "421");
+  ASSERT(Asked("GET / HTTP/1.1\r\nHost: localhost:80\r\n\r\n") = "421");
+  ASSERT(Asked("GET / HTTP/1.1\r\nHost: [::1]\r\n\r\n") = "421");
+  ASSERT(Asked("GET / HTTP/1.1\r\nHost: localhost.a.example:8080\r\n\r\n") = "421");
+  ASSERT(Asked("GET / HTTP/1.1\r\nHost: x.tide.example\r\n\r\n") = "421");
+  hosts := "localhost:80"; ASSERT(Asked("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n") = "GET / "); hosts := ""
+END CheckRefusals;
+
+(* A web page elsewhere makes the browser send something here. *)
+(* A head may have as many bytes as the setup says, in one line or in many. *)
+PROCEDURE CheckHeads;
+VAR rest: INTEGER;
+
+  PROCEDURE Long(most: INTEGER);
+  BEGIN
+    maxHead := most; IF most = 0 THEN most := 16384 END;
+    rest := most - LEN(Get) - 4; ASSERT(Asked(Get + "A:" + Many("a", rest - 2) + "\r\n\r\n") = "GET / "); ASSERT(Asked(Get + "A:" + Many("a", rest - 1) + "\r\n\r\n") = "431");
+    ASSERT(Text.Contains(why, "the head is longer than " + Text.FromInt(most) + " bytes"));
+    rest := most - 26; ASSERT(Text.StartsWith(Asked("GET /" + Many("a", rest) + " HTTP/1.1\r\nHost:a\r\n\r\n"), "GET /a")); ASSERT(Asked("GET /" + Many("a", rest + 1) + " HTTP/1.1\r\nHost:a\r\n\r\n") = "431"); ASSERT(Asked("GET /" + Many("a", most) + " HTTP/1.1\r\nHost:a\r\n\r\n") = "414");
+    ASSERT(why = "the first line is longer than the " + Text.FromInt(most) + " bytes of a head")
+  END Long;
+
+  PROCEDURE Opens(most: INTEGER): BOOLEAN;
+  VAR setup: S.Setup; other: S.Session;
+  BEGIN setup.maxHead := most
+  RETURN S.Open(other, setup) = S.Ok
+  END Opens;
+
+BEGIN
+  Long(0); Long(100); Long(5000); Long(65536); maxHead := 0; ASSERT(Opens(1) & Opens(65536) & ~Opens(65537) & ~Opens(-1));
+  (* What a log says, without anything that the client could do to it. *)
+  ASSERT(Asked("GET / HTTP/1.1\r\nHost: a\r\nX : 1\r\n\r\n") = "400"); ASSERT(Text.StartsWith(why, "the request breaks the rules")); ASSERT(Asked(Post + "Content-Length: 11\r\n\r\n") = "413"); ASSERT(why = "the body is longer than 10 bytes");
+  hosts := "b"; ASSERT(Asked(Get + "\r\n") = "421"); ASSERT(why = "it is for the host 'a.example', which is not among the hosts"); hosts := ""; origins := "http://b"; ASSERT(Asked(Post + "Origin: \u{E9}\t[2J" + Many("x", 200) + "\r\n\r\n") = "403"); ASSERT(why = "a page of '??[2J" + Many("x", 95) + "...' sent it, which is not among the origins"); origins := ""
+END CheckHeads;
+
+PROCEDURE CheckPages;
+VAR i: INTEGER; other: STRING;
+
+  PROCEDURE From(origin: STRING): STRING;
+  RETURN Asked("POST / HTTP/1.1\r\nHost: tide.example:8080\r\nOrigin: " + origin + "\r\n\r\n")
+  END From;
+
+  PROCEDURE By(method, more: STRING): STRING;
+  RETURN Asked(method + " / HTTP/1.1\r\nHost: tide.example:8080\r\n" + more + "\r\n")
+  END By;
+
+BEGIN
+  origins := "http://tide.example:8080 https://shop.example";
+  ASSERT(From("http://tide.example:8080") = "POST / "); ASSERT(From("HTTP://Tide.Example:8080") = "POST / "); ASSERT(From("https://shop.example") = "POST / "); ASSERT(From("https://shop.example:443") = "POST / ");
+  (* Not a browser. *)
+  ASSERT(By("POST", "") = "POST / "); ASSERT(By("DELETE", "Referer: http://b/\r\n") = "DELETE / ");
+  (* These change nothing, or a program that lets them is at fault. *)
+  ASSERT(By("GET", "Origin: http://b\r\n") = "GET / "); ASSERT(By("HEAD", "Origin: null\r\n") = "HEAD / "); ASSERT(By("OPTIONS", "Origin: http://b\r\n") = "OPTIONS / ");
+  (* All others do, also those that nobody has heard of. *)
+  ASSERT(By("PUT", "Origin: http://b\r\n") = "403"); ASSERT(By("DELETE", "Origin: http://b\r\n") = "403"); ASSERT(By("PATCH", "origin: http://b\r\n") = "403"); ASSERT(By("get", "Origin: http://b\r\n") = "403"); ASSERT(By("SWIM", "Origin: http://b\r\n") = "403");
+  (* A browser that does not tell. *)
+  ASSERT(From("null") = "403"); ASSERT(From("") = "403"); origins := "http://tide.example:8080 null"; ASSERT(From("null") = "403"); origins := "http://tide.example:8080 https://shop.example";
+  (* Another program on the same computer. *)
+  ASSERT(From("http://tide.example") = "403"); ASSERT(From("http://tide.example:80") = "403"); ASSERT(From("http://tide.example:8081") = "403"); ASSERT(From("https://shop.example:80") = "403"); ASSERT(From("https://shop.example:8080") = "403");
+  (* The scheme counts: whoever sits between may write http pages, but not https ones. *)
+  ASSERT(From("https://tide.example:8080") = "403"); ASSERT(From("http://shop.example") = "403"); ASSERT(From("http://shop.example:443") = "403");
+  (* A name that only begins or ends like it, and what no browser sends. *)
+  ASSERT(From("https://shop.example.evil") = "403"); ASSERT(From("http://tide.example:80801") = "403"); ASSERT(From("https://shop.exampl") = "403");
+  ASSERT(From("https://xshop.example") = "403"); ASSERT(From("https://shop.example/") = "403"); ASSERT(From("https://a@shop.example") = "403"); ASSERT(From("https://b https://shop.example") = "403"); ASSERT(From("shop.example") = "403"); ASSERT(From("https://shop.example, https://b") = "403");
+  (* Two of them: both must fit, whichever comes first. *)
+  ASSERT(By("POST", "Origin: https://shop.example\r\nOrigin: http://b\r\n") = "403"); ASSERT(By("POST", "Origin: http://b\r\nOrigin: https://shop.example\r\n") = "403");
+  (* The host decides first, and nobody is asked to go on with a body that nobody wants. *)
+  hosts := "a"; ASSERT(From("http://b") = "421"); hosts := ""; ASSERT(By("POST", "Origin: http://b\r\nExpect: 100-continue\r\nContent-Length: 5\r\n") = "403");
+  (* A server that does not know its names goes by the one it is called. *)
+  origins := "self"; ASSERT(From("http://tide.example:8080") = "POST / "); ASSERT(From("http://tide.example") = "403"); ASSERT(From("https://tide.example:8080") = "403"); ASSERT(From("null") = "403"); ASSERT(From("self") = "403"); ASSERT(Asked("POST / HTTP/1.1\r\nHost: a\r\nOrigin: http://a:80\r\n\r\n") = "POST / "); ASSERT(Asked("POST / HTTP/1.0\r\nOrigin: http://a\r\n\r\n") = "403");
+  origins := ""; ASSERT(From("http://b") = "POST / ");
+  ASSERT(M.IsOrigin("http://a") & M.IsOrigin("https://[::1]:80") & M.IsOrigin("app+x-1.y://localhost")); FOR i := 0 TO 9 DO
+    CASE i OF 0: other := "" | 1: other := "null" | 2: other := "a" | 3: other := "http://" | 4: other := "://a" | 5: other := "http://a/" | 6: other := "1p://a" | 7: other := "http://a b" | 8: other := "http://" + Many("a", 400) ELSE other := "ht\u{E9}://a" END;
+    ASSERT(~M.IsOrigin(other))
+  END
+END CheckPages;
+
+(* The request comes with its host as "a", and the target is what counts. *)
+PROCEDURE HostOf(target, field: STRING): STRING;
+VAR result: STRING;
+BEGIN result := Asked("GET " + target + " HTTP/1.1\r\nHost: " + field + "\r\n\r\n"); IF Text.StartsWith(result, "GET ") THEN ASSERT(request.target = target); result := result + request.host END
+RETURN result
+END HostOf;
+
+(* What proxies, browsers, containers and curl send. *)
+PROCEDURE CheckRealClients;
+VAR value: STRING;
+BEGIN
+  (* RFC 9112, section 3.2.2: a server must accept the absolute form, and its host counts. *)
+  ASSERT(HostOf("http://b.example/x%20y?day=1", "a") = "GET /x y b.example");
+  ASSERT(M.Query(request, "day", value));
+  ASSERT(value = "1");
+  ASSERT(M.Find(request.headers, "Host", value));
+  ASSERT(value = "a");
+  ASSERT(HostOf("/x", "a:80") = "GET /x a:80"); ASSERT(HostOf("HTTPS://[::1]:8080", "a") = "GET / [::1]:8080"); ASSERT(HostOf("http://b?day=2/3", "a") = "GET / b"); ASSERT(M.Query(request, "day", value)); ASSERT(value = "2/3"); ASSERT(HostOf("http://b//c/../d", "a") = "GET //d b"); ASSERT(HostOf("/x?to=http://b/", "a") = "GET /x a");
+  ASSERT(HostOf("http://u@b/", "a") = "400"); ASSERT(HostOf("http://u:p@b/", "a") = "400"); ASSERT(HostOf("http://", "a") = "400"); ASSERT(HostOf("http:///x", "a") = "400"); ASSERT(HostOf("http:/b/", "a") = "400"); ASSERT(HostOf("httpx://b/", "a") = "400"); ASSERT(HostOf("ftp://b/", "a") = "400"); ASSERT(HostOf("b/x", "a") = "400"); ASSERT(HostOf("http://b:/", "a") = "400"); ASSERT(HostOf("http://b\\c/", "a") = "400"); ASSERT(HostOf("http://b/../c", "a") = "400"); ASSERT(HostOf("http://b/#c", "a") = "400"); ASSERT(HostOf("http://b/", "a/b") = "400"); ASSERT(Asked("GET http://b/ HTTP/1.1\r\n\r\n") = "400");
+  hosts := "tide.example"; ASSERT(HostOf("http://tide.example/x", "b") = "GET /x tide.example"); ASSERT(HostOf("http://b/x", "tide.example") = "421"); ASSERT(HostOf("http://tide.example.b/x", "tide.example") = "421"); hosts := "localhost:8080"; ASSERT(HostOf("http://LOCALHOST:8080/", "b") = "GET / LOCALHOST:8080"); ASSERT(HostOf("http://localhost/", "localhost:8080") = "421"); hosts := "";
+  (* Browsers leave these characters as they are. *)
+  ASSERT(PathOf("/?filter[name]=x|y&a\\b=^`{}") = "GET / "); ASSERT(request.target = "/?filter[name]=x|y&a\\b=^`{}"); ASSERT(M.Query(request, "filter[name]", value)); ASSERT(value = "x|y"); ASSERT(M.Query(request, "a\\b", value)); ASSERT(value = "^`{}"); ASSERT(PathOf("/a[1]|b^c") = "GET /a[1]|b^c ");
+  ASSERT(PathOf("/a`b") = "400"); ASSERT(PathOf("/a{b") = "400"); ASSERT(PathOf("/a}b") = "400"); ASSERT(PathOf("/a\\b?c") = "400"); ASSERT(PathOf("/?a\"b") = "400"); ASSERT(PathOf("/?a<b") = "400"); ASSERT(PathOf("/?a>b") = "400"); ASSERT(PathOf("/?a#b") = "400"); ASSERT(PathOf("/?a%b") = "400"); ASSERT(PathOf("/?a%") = "400"); ASSERT(PathOf("/?a\tb") = "400"); ASSERT(PathOf("/?a\u{7F}") = "400"); ASSERT(PathOf("/?a\u{E9}") = "400");
+  (* Containers find each other by names with an underscore. *)
+  ASSERT(HostOf("/", "my_service:8080") = "GET / my_service:8080"); ASSERT(HostOf("/", "_a.b_") = "GET / _a.b_"); ASSERT(HostOf("/", "1.2.3_4") = "GET / 1.2.3_4"); ASSERT(HostOf("/", "-a_") = "400"); hosts := "my_service"; ASSERT(HostOf("/", "my_service:8080") = "GET / my_service:8080"); hosts := "";
+  (* What curl --http2 -d a=1 sends. The offer is passed over, and every rule for the body holds as without it. *)
+  ASSERT(Asked("POST / HTTP/1.1\r\nHost: a\r\nUser-Agent: curl/8.7.1\r\nAccept: */*\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAoAAAAAIAAAAA\r\nContent-Length: 3\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\na=1") = "POST / a=1"); ASSERT(M.Find(request.headers, "Upgrade", value)); ASSERT(value = "h2c");
+  ASSERT(S.Reply(s, 200, none, B("hello")) = S.Ok); ASSERT(Hears(50) = Fine + Five + "\r\nhello"); ASSERT(S.Step(s) = S.Waiting);
+  ASSERT(Asked(Post + "Upgrade: h2c\r\n" + Pieces + "\r\n5\r\nhello\r\n0\r\n\r\n") = "POST / hello"); ASSERT(Asked(Post + "Upgrade: h2c\r\n" + Five + Pieces + "\r\n0\r\n\r\n") = "400"); ASSERT(Asked(Post + Five + "Upgrade: h2c\r\n" + Five + "\r\nhello") = "400"); ASSERT(Asked("GET / HTTP/1.1\r\nUpgrade: h2c\r\n\r\n") = "400"); ASSERT(Asked(Post + "Upgrade: h2c\r\nContent-Length: 11\r\n\r\n") = "413")
+END CheckRealClients;
+
+(* A session that has read this request, all of it. *)
+PROCEDURE Take(input: STRING);
+VAR body: STRING;
+BEGIN Load(input); OpenServer; S.SetTime(s, 784111777); ASSERT(FeedServer(0, wireSize, 100, body) = wireSize); ASSERT(S.GetRequest(s, request) = S.Ok)
+END Take;
+
+PROCEDURE CheckReplies;
+VAR h: M.Headers; step, taken: INTEGER; block: ARRAY 9000 OF BYTE; body: STRING;
+BEGIN
+  FOR step := 1 TO 50 DO
+    h := none; ASSERT(M.Add(h, "Content-Type", "text/plain") = M.Ok); Take(Get + "\r\n"); ASSERT(S.Step(s) = S.Ready); ASSERT(S.Reply(s, 200, h, B("hello")) = S.Ok); ASSERT(S.Reply(s, 200, h, B("hello")) = S.InvalidState);
+    ASSERT(Hears(step) = Fine + Date + "Content-Type: text/plain\r\n" + Five + "\r\nhello"); ASSERT((S.Step(s) = S.Waiting) & S.IsIdle(s));
+    Take("HEAD / HTTP/1.1\r\nHost: a\r\n\r\n"); ASSERT(S.Reply(s, 200, none, B("hello")) = S.Ok); ASSERT(Hears(step) = Fine + Date + Five + "\r\n"); ASSERT(S.Step(s) = S.Waiting)
+  END;
+  (* A Date of the program's own, and none without the time. *)
+  h := none; ASSERT(M.Add(h, "date", "today") = M.Ok); Take(Get + "\r\n"); ASSERT(S.Reply(s, 200, h, B("")) = S.Ok); ASSERT(Hears(50) = Fine + "date: today\r\nContent-Length: 0\r\n\r\n"); Take(Get + "\r\n"); S.SetTime(s, 0); ASSERT(S.Reply(s, 421, none, B("")) = S.Ok); ASSERT(Hears(50) = "HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\n\r\n");
+  Take(Get + "\r\n"); ASSERT(S.Reply(s, 204, none, B("x")) = S.InvalidRange); ASSERT(S.Reply(s, 204, none, B("")) = S.Ok); ASSERT(Hears(9) = "HTTP/1.1 204 No Content\r\n" + Date + "\r\n"); ASSERT(S.Step(s) = S.Waiting);
+  Take(Get + "\r\n"); ASSERT(S.Reply(s, 100, none, B("")) = S.InvalidRange); ASSERT(S.Reply(s, 600, none, B("")) = S.InvalidRange); ASSERT(S.Reply(s, 205, none, B("")) = S.Unsupported); ASSERT(S.Step(s) = S.Ready);
+  (* Headers that together do not fit: nothing has been sent, and another answer is possible. *)
+  h := none; FOR step := 1 TO 3 DO ASSERT(M.Add(h, "X", Many("a", 3000)) = M.Ok) END; ASSERT(S.Reply(s, 200, h, B("")) = S.TooLarge); ASSERT(S.Step(s) = S.Ready); ASSERT(S.Reply(s, 500, none, B("")) = S.Ok); ASSERT(Text.StartsWith(Hears(50), "HTTP/1.1 500 "));
+  (* A long one. *)
+  body := Many("0123456789", 5000); Take(Get + "\r\n"); ASSERT(S.Reply(s, 200, none, Text.Encode(body)) = S.Ok); ASSERT(Hears(50) = Fine + Date + "Content-Length: 50000\r\n\r\n" + body);
+  (* In pieces, with a length and without. *)
+  FOR step := 0 TO 8999 DO block[step] := 97 END; Take(Get + "\r\n"); ASSERT(S.Write(s, block, 0, 1, taken) = S.InvalidState); ASSERT(S.Start(s, 200, 9000, none) = S.Ok); ASSERT((S.Write(s, block, 0, 5, taken) = S.Ok) & (taken = 0)); ASSERT(Hears(50) = Fine + Date + "Content-Length: 9000\r\n\r\n"); ASSERT(S.Step(s) = S.Writing);
+  ASSERT(S.Write(s, block, 0, 9000, taken) = S.Ok); ASSERT((taken > 0) & (Hears(50) = Many("a", taken))); step := taken; ASSERT(S.Write(s, block, step - 1, 9001 - step, taken) = S.InvalidRange); ASSERT(S.Write(s, block, step, 9000 - step, taken) = S.Ok); ASSERT(step + taken = 9000); ASSERT(S.End(s) = S.Ok); ASSERT(S.End(s) = S.InvalidState); ASSERT(Hears(50) = Many("a", taken)); ASSERT(S.Step(s) = S.Waiting);
+  Take(Get + "\r\n"); ASSERT(S.Start(s, 200, S.Unknown, none) = S.Ok); ASSERT(Hears(50) = Fine + Date + Pieces + "\r\n"); ASSERT(S.Write(s, block, 0, 5, taken) = S.Ok); ASSERT(Hears(50) = "5\r\naaaaa\r\n"); ASSERT((S.Write(s, block, 0, 0, taken) = S.Ok) & (S.Step(s) = S.Writing)); ASSERT(S.Write(s, block, 0, 17, taken) = S.Ok); ASSERT(S.End(s) = S.Ok); ASSERT(Hears(3) = "11\r\n" + Many("a", 17) + "\r\n0\r\n\r\n"); ASSERT(S.Step(s) = S.Waiting);
+  Take("HEAD / HTTP/1.1\r\nHost: a\r\n\r\n"); ASSERT(S.Start(s, 200, S.Unknown, none) = S.Ok); ASSERT(Hears(50) = Fine + Date + Pieces + "\r\n"); ASSERT((S.Write(s, block, 0, 5, taken) = S.Ok) & (taken = 5)); ASSERT(S.End(s) = S.Ok); ASSERT(S.Step(s) = S.Waiting);
+  (* Less than was announced: only the end of the connection can tell the client. *)
+  Take(Get + "\r\n"); ASSERT(S.Start(s, 200, 9, none) = S.Ok); ASSERT(LEN(Hears(50)) > 0); ASSERT(S.Write(s, block, 0, 5, taken) = S.Ok); ASSERT(Hears(50) = "aaaaa"); ASSERT(S.End(s) = S.InvalidRange); ASSERT((S.Step(s) = S.Over) & (S.Failure(s) = S.InvalidRange))
+END CheckReplies;
+
+(* Health checks and proxies that speak HTTP/1.0: ab, HAProxy, nginx as it comes. *)
+PROCEDURE CheckOld;
+CONST Old = "GET / HTTP/1.0\r\n"; Kept = "Connection: Keep-Alive\r\n"; Shut = "Connection: close\r\n";
+VAR taken: INTEGER; block: ARRAY 5 OF BYTE; body: STRING;
+BEGIN
+  ASSERT(Asked(Old + "\r\n") = "GET / "); ASSERT(request.host = ""); ASSERT(Asked(Old + "Host: a:1\r\n\r\n") = "GET / "); ASSERT(request.host = "a:1"); ASSERT(Asked("POST / HTTP/1.0\r\n" + Five + "\r\nhello") = "POST / hello");
+  ASSERT(Asked(Old + "Host: a\r\nHost: a\r\n\r\n") = "400"); ASSERT(Asked(Old + "Host: a/b\r\n\r\n") = "400"); ASSERT(Asked("POST / HTTP/1.0\r\n" + Pieces + "\r\n0\r\n\r\n") = "400"); ASSERT(Asked("GET / http/1.0\r\n") = "400");
+  (* The one without a host is judged like one with a wrong host. *)
+  hosts := "a"; ASSERT(Asked(Old + "\r\n") = "421"); ASSERT(Asked(Old + "Host: b\r\n\r\n") = "421"); ASSERT(Asked(Old + "Host: a\r\n\r\n") = "GET / "); hosts := "";
+  (* The answer is one of HTTP/1.1, and the connection closes unless the client asked for the other. *)
+  Take(Old + "\r\n"); ASSERT(S.Reply(s, 200, none, B("hello")) = S.Ok); ASSERT(Hears(50) = Fine + Date + Five + Shut + "\r\nhello"); ASSERT((S.Step(s) = S.Over) & (S.Failure(s) = S.Ok));
+  Take(Old + Kept + "\r\n"); ASSERT(S.Reply(s, 200, none, B("hello")) = S.Ok); ASSERT(Hears(50) = Fine + "Connection: keep-alive\r\n" + Date + Five + "\r\nhello"); ASSERT(S.Step(s) = S.Waiting);
+  Take(Old + "Connection: keep-alive, close\r\n\r\n"); ASSERT(S.Reply(s, 200, none, B("hello")) = S.Ok); ASSERT(Hears(50) = Fine + Date + Five + Shut + "\r\nhello"); ASSERT(S.Step(s) = S.Over);
+  Take(Get + Kept + "\r\n"); ASSERT(S.Reply(s, 200, none, B("hello")) = S.Ok); ASSERT(Hears(50) = Fine + Date + Five + "\r\nhello"); ASSERT(S.Step(s) = S.Waiting);
+  (* It knows no chunks, so the end of the connection is the end of the body. *)
+  FOR taken := 0 TO 4 DO block[taken] := 97 END;
+  Take(Old + Kept + "\r\n"); ASSERT(S.Start(s, 200, S.Unknown, none) = S.Ok); ASSERT(Hears(50) = Fine + Date + Shut + "\r\n"); ASSERT((S.Write(s, block, 0, 5, taken) = S.Ok) & (taken = 5)); ASSERT(Hears(3) = "aaaaa"); ASSERT(S.Step(s) = S.Writing); ASSERT((S.Write(s, block, 0, 2, taken) = S.Ok) & (taken = 2)); ASSERT(S.End(s) = S.Ok); ASSERT(Hears(50) = "aa"); ASSERT((S.Step(s) = S.Over) & (S.Failure(s) = S.Ok));
+  Take("HEAD / HTTP/1.0\r\n\r\n"); ASSERT(S.Start(s, 200, S.Unknown, none) = S.Ok); ASSERT(Hears(50) = Fine + Date + Shut + "\r\n"); ASSERT(S.Write(s, block, 0, 5, taken) = S.Ok); ASSERT(S.End(s) = S.Ok); ASSERT(S.Step(s) = S.Over);
+  Take(Old + Kept + "\r\n"); ASSERT(S.Start(s, 200, 5, none) = S.Ok); ASSERT(LEN(Hears(50)) > 0); ASSERT(S.Write(s, block, 0, 5, taken) = S.Ok); ASSERT(S.End(s) = S.Ok); ASSERT(Hears(50) = "aaaaa"); ASSERT(S.Step(s) = S.Waiting);
+  (* It knows no 100 either. *)
+  Load("POST / HTTP/1.0\r\n" + Five + "Expect: 100-continue\r\n\r\nhello"); OpenServer; ASSERT(FeedServer(0, wireSize - 5, 1000, body) = wireSize - 5); ASSERT(S.Step(s) = S.Waiting); ASSERT(FeedServer(wireSize - 5, wireSize, 1000, body) = wireSize); ASSERT((S.Step(s) = S.Ready) & (body = "hello"))
+END CheckOld;
+
+(* From request to request, and the ends of a connection. *)
+PROCEDURE CheckKeeping;
+VAR at: INTEGER; body: STRING;
+BEGIN
+  (* The second request has to wait for the first answer. *)
+  Load(Post + Five + "\r\nhelloGET /next HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\nmore"); OpenServer; at := FeedServer(0, wireSize, 1000, body); ASSERT((body = "hello") & (Piece(at, 9) = "GET /next")); ASSERT(FeedServer(at, wireSize, 1000, body) = at);
+  ASSERT(S.Reply(s, 200, none, B("")) = S.Ok); ASSERT(FeedServer(at, wireSize, 1000, body) = at); ASSERT(Hears(50) = Fine + "Content-Length: 0\r\n\r\n"); at := FeedServer(at, wireSize, 1000, body); ASSERT(at = wireSize - 4); ASSERT(S.GetRequest(s, request) = S.Ok); ASSERT(request.path = "/next");
+  ASSERT(S.Reply(s, 200, none, B("")) = S.Ok); ASSERT(Hears(50) = Fine + "Content-Length: 0\r\nConnection: close\r\n\r\n"); ASSERT((S.Step(s) = S.Over) & (S.Failure(s) = S.Ok)); ASSERT(FeedServer(at, wireSize, 1000, body) = wireSize); ASSERT(body = "hello");
+  (* Nothing after a refusal is taken for a request. *)
+  Load(Post + Five + Pieces + "\r\n0\r\n\r\nGET /secret HTTP/1.1\r\nHost: a\r\n\r\n"); OpenServer; ASSERT(FeedServer(0, wireSize, 1000, body) = wireSize); ASSERT(S.GetRequest(s, request) = S.InvalidState); ASSERT(S.Reply(s, 200, none, B("")) = S.InvalidState); ASSERT(Hears(50) = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); ASSERT(S.Step(s) = S.Over);
+  (* The client waits for a word before it sends the body. *)
+  Load(Post + Five + "Expect: 100-Continue\r\n\r\nhello"); OpenServer; at := FeedServer(0, wireSize - 5, 1000, body); ASSERT(Hears(3) = "HTTP/1.1 100 Continue\r\n\r\n"); ASSERT(S.Step(s) = S.Waiting); ASSERT(FeedServer(at, wireSize, 1000, body) = wireSize); ASSERT(S.Step(s) = S.Ready); ASSERT(S.Reply(s, 200, none, B("")) = S.Ok); ASSERT(Hears(50) = Fine + "Content-Length: 0\r\n\r\n");
+  (* An answer before all of the request is here is the last one. *)
+  Load(Post + Five + "\r\nhelloGET / HTTP/1.1\r\n"); OpenServer; at := FeedServer(0, LEN(Post + Five) + 4, 1000, body); ASSERT(S.Step(s) = S.Waiting); ASSERT(S.Reply(s, 403, none, B("")) = S.Ok); ASSERT(FeedServer(at, wireSize, 1000, body) = wireSize); ASSERT(Text.Contains(Hears(50), "\r\nConnection: close\r\n")); ASSERT(S.Step(s) = S.Over);
+  (* The end. *)
+  OpenServer; ASSERT(S.IsIdle(s)); S.Ended(s); ASSERT((S.Step(s) = S.Over) & (S.Failure(s) = S.Closed)); OpenServer; ASSERT(FeedServer(0, 20, 5, body) = 20); ASSERT(~S.IsIdle(s)); S.Ended(s); ASSERT((S.Step(s) = S.Over) & (S.Failure(s) = S.Lost));
+  Take(Get + "\r\n"); S.Ended(s); ASSERT(S.Step(s) = S.Ready); ASSERT(S.Reply(s, 200, none, B("hello")) = S.Ok); ASSERT(Text.EndsWith(Hears(50), "Connection: close\r\n\r\nhello")); ASSERT(S.Step(s) = S.Over);
+  Take(Get + "\r\n"); S.CloseSoon(s); ASSERT(S.Reply(s, 200, none, B("")) = S.Ok); ASSERT(LEN(Hears(50)) > 0); ASSERT(S.Step(s) = S.Over); OpenServer; S.CloseSoon(s); ASSERT(S.Step(s) = S.Over); Take(Get + "\r\n"); S.Stop(s, S.TimedOut); ASSERT((S.Step(s) = S.Over) & (S.Failure(s) = S.TimedOut)); ASSERT(S.Reply(s, 200, none, B("")) = S.InvalidState)
+END CheckKeeping;
+
+(* ---- Values ---- *)
+
+PROCEDURE CheckValues;
+VAR h: M.Headers; name, value: STRING; i: INTEGER;
+BEGIN
+  ASSERT(M.Add(h, "X", "a\r\nY: b") = M.InvalidHeader);
+  ASSERT(M.Add(h, "X", "a\nb") = M.InvalidHeader);
+  ASSERT(M.Add(h, "X", "a\r") = M.InvalidHeader);
+  ASSERT(M.Add(h, "X", "a\u{0}b") = M.InvalidHeader);
+  ASSERT(M.Add(h, "X", "\u{7F}") = M.InvalidHeader);
+  ASSERT(M.Add(h, "X", "\u{E9}") = M.InvalidHeader);
+  ASSERT(M.Add(h, "X", "\u{10D}") = M.InvalidHeader);
+  ASSERT(M.Add(h, "X", " a") = M.InvalidHeader);
+  ASSERT(M.Add(h, "X", "a\t") = M.InvalidHeader);
+  ASSERT(M.Add(h, "X: a\r\nY", "b") = M.InvalidHeader); ASSERT(M.Add(h, "X:", "b") = M.InvalidHeader); ASSERT(M.Add(h, "X ", "b") = M.InvalidHeader); ASSERT(M.Add(h, "", "b") = M.InvalidHeader); ASSERT(M.Add(h, "\u{10D}", "b") = M.InvalidHeader);
+  ASSERT(M.Add(h, "Content-length", "5") = M.InvalidHeader);
+  ASSERT(M.Add(h, "Transfer-Encoding", "chunked") = M.InvalidHeader);
+  ASSERT(M.Add(h, "HOST", "a") = M.InvalidHeader);
+  ASSERT(M.Add(h, "Connection", "close") = M.InvalidHeader);
+  ASSERT(M.AddSecret(h, "Upgrade", "x") = M.InvalidHeader);
+  ASSERT(M.Add(h, "Expect", "100-continue") = M.InvalidHeader);
+  ASSERT(M.Count(h) = 0);
+  ASSERT(M.Add(h, "X", "") = M.Ok); ASSERT(M.Add(h, "Cookie", "a=b") = M.Ok); ASSERT(M.Add(h, "x", "a \t\"b\"") = M.Ok); ASSERT(M.AddSecret(h, "X-Api-Key", "k") = M.Ok); ASSERT(M.Add(h, "authorization", "Basic x") = M.Ok); ASSERT(M.Add(h, "Z", "z") = M.Ok); ASSERT(M.Find(h, "X", value)); ASSERT(value = ""); ASSERT(M.HasSecret(h));
+  M.DropSecrets(h); ASSERT(~M.HasSecret(h)); ASSERT(M.Count(h) = 3); ASSERT(M.Get(h, 1, name, value)); ASSERT((name = "x") & (value = "a \t\"b\"")); ASSERT(M.Get(h, 2, name, value)); ASSERT((name = "Z") & ~M.Get(h, 3, name, value) & ~M.Get(h, -1, name, value)); ASSERT(~M.Find(h, "Cookie", value));
+  FOR i := 4 TO 1000 DO ASSERT(M.Add(h, "X" + Text.FromInt(i), Text.FromInt(-i)) = M.Ok) END; FOR i := 4 TO 1000 DO ASSERT(M.Get(h, i - 1, name, value) & (name = "X" + Text.FromInt(i)) & (value = Text.FromInt(-i))); ASSERT(M.Find(h, "x" + Text.FromInt(i), value) & (value = Text.FromInt(-i))) END;
+  ASSERT(M.FormatDate(0) = "Thu, 01 Jan 1970 00:00:00 GMT"); ASSERT(M.FormatDate(951782400) = "Tue, 29 Feb 2000 00:00:00 GMT"); ASSERT(M.FormatDate(951868799) = "Tue, 29 Feb 2000 23:59:59 GMT"); ASSERT(M.FormatDate(951868800) = "Wed, 01 Mar 2000 00:00:00 GMT"); ASSERT(M.FormatDate(4107542399) = "Sun, 28 Feb 2100 23:59:59 GMT"); ASSERT(M.FormatDate(4107542400) = "Mon, 01 Mar 2100 00:00:00 GMT"); ASSERT(M.FormatDate(253402300799) = "Fri, 31 Dec 9999 23:59:59 GMT"); ASSERT(M.FormatDate(253402300800) = ""); ASSERT(M.FormatDate(-1) = "");
+  ASSERT(M.IsAmong("A.example", "b a.example")); ASSERT(~M.IsAmong("", "a")); ASSERT(~M.IsAmong("a", "")); ASSERT(~M.IsAmong(":80", " ")); ASSERT(M.IsAmong("a:81", "b A") & M.IsAmong("a", "a:80") & M.IsAmong("[::1]:81", "[::1]") & M.IsAmong("[::1]", "[::1]:80") & M.IsAmong("a:81", "a:80 a:81"));
+  ASSERT(~M.IsAmong("a", "a:81") & ~M.IsAmong("a:80", "a:81") & ~M.IsAmong("a", "ab ba") & ~M.IsAmong("[::1]", "[::2]") & ~M.IsAmong("a.example", "a.exampl") & ~M.IsAmong("a:8", "a:80")); ASSERT(M.Describe(M.Lost) = "the connection broke"); ASSERT(M.Describe(M.HostsUnreadable) = "the file /etc/hosts exists but cannot be read, so no server was asked"); ASSERT(M.Describe(77) = "unknown status 77")
+END CheckValues;
+
+(* A request whose head has so many headers with values of this length. With wide, one of them has an e with an accent in two bytes. *)
+PROCEDURE Headed(count, length: INTEGER; wide: BOOLEAN);
+VAR text, name, value, tail: STRING; i, at, used: INTEGER; body: Bytes.Range; setup: S.Setup;
+BEGIN
+  tail := Many("v", length); text := "GET / HTTP/1.1\r\nHost: a.example\r\n"; IF wide THEN text := text + "Wide: >\u{C3}\u{A9}<\r\n" END;
+  FOR i := 1 TO count DO text := text + "X" + Text.FromInt(i) + ": " + Text.FromInt(-i) + tail + "\r\n" END;
+  Load(text + "cookie: a=b\r\n\r\n"); setup.maxHead := 65536; ASSERT(S.Open(s, setup) = S.Ok);
+  WHILE at < wireSize DO S.Feed(s, wire, at, wireSize - at, used, body); ASSERT(used > 0); INC(at, used) END;
+  ASSERT(S.GetRequest(s, request) = S.Ok); ASSERT((request.host = "a.example") & (M.Count(request.headers) = count + 2 + ORD(wide)));
+  IF wide THEN ASSERT(M.Get(request.headers, 1, name, value)); ASSERT((name = "Wide") & (value = ">\u{E9}<")) END;  (* wide *)
+  FOR i := 1 TO count DO ASSERT(M.Get(request.headers, i + ORD(wide), name, value)); ASSERT((name = "X" + Text.FromInt(i)) & (value = Text.FromInt(-i) + tail)) END;
+  ASSERT(M.Find(request.headers, "Cookie", value) & (value = "a=b")); ASSERT(M.HasSecret(request.headers))  (* secret *)
+END Headed;
+
+PROCEDURE CheckHeadSizes;
+BEGIN
+  Headed(0, 0, FALSE); Headed(1, 0, TRUE); Headed(3, 10, TRUE); Headed(61, 5, FALSE); Headed(62, 5, FALSE); Headed(63, 5, FALSE); Headed(64, 5, FALSE); Headed(300, 40, TRUE);
+  Headed(1, 254, FALSE); Headed(1, 255, FALSE); Headed(1, 4000, FALSE); Headed(1, 4100, FALSE); Headed(2, 30000, TRUE); Headed(20, 200, FALSE)
+END CheckHeadSizes;
+
+(* The second in Date is that of each answer, and an answer that could not be made leaves nothing behind. *)
+PROCEDURE CheckDates;
+VAR h: M.Headers; setup: S.Setup; i: INTEGER;
+  PROCEDURE Next(seconds: INTEGER);
+  VAR at, used: INTEGER; body: Bytes.Range;
+  BEGIN Load(Get + "\r\n"); S.SetTime(s, seconds); WHILE at < wireSize DO S.Feed(s, wire, at, wireSize - at, used, body); INC(at, used) END; ASSERT(S.Step(s) = S.Ready)
+  END Next;
+  PROCEDURE Told(): STRING;
+  VAR n, i: INTEGER; text: STRING;
+  BEGIN WHILE S.Step(s) = S.Sending DO S.Output(s, wire, n); FOR i := 0 TO n - 1 DO text := text + STR(CHR(wire[i])) END; S.Sent(s, n) END
+  RETURN text
+  END Told;
+BEGIN
+  ASSERT(M.Add(h, "Long", Many("x", 9000)) = M.Ok); ASSERT(S.Open(s, setup) = S.Ok);
+  FOR i := 0 TO 2 DO
+    Next(784111777 + i); ASSERT(S.Reply(s, 200, h, B("lost")) = S.TooLarge); ASSERT(S.Reply(s, 200, none, B("")) = S.Ok);  (* again *)
+    ASSERT(Told() = Fine + "Date: Sun, 06 Nov 1994 08:49:3" + Text.FromInt(7 + i) + " GMT\r\nContent-Length: 0\r\n\r\n")  (* date *)
+  END
+END CheckDates;
+
+(* Bodies of many lengths leave whole, with Output and with Rest, in blocks of any size. *)
+PROCEDURE CheckBodies;
+VAR n, i, at, used, count, start, size, rests: INTEGER; body: Bytes.Range; text, got: STRING; setup: S.Setup; small: ARRAY 100 OF BYTE; whole: ARRAY 700 OF BYTE;
+BEGIN
+  setup.maxHead := 0; ASSERT(S.Open(s, setup) = S.Ok); ASSERT(~S.Rest(s, whole, start, count));
+  FOR n := 0 TO 9 DO
+    size := n * n * 9; text := ""; FOR i := 1 TO size DO text := text + STR(CHR(97 + i MOD 26)) END;
+    Load(Get + "\r\n"); at := 0; WHILE at < wireSize DO S.Feed(s, wire, at, wireSize - at, used, body); INC(at, used) END;
+    ASSERT(S.Reply(s, 200, none, B(text)) = S.Ok); ASSERT(~S.Rest(s, whole, start, count)); got := "";
+    WHILE S.Step(s) = S.Sending DO
+      IF (n MOD 2 = 1) & S.Rest(s, whole, start, count) THEN INC(rests); ASSERT((count > 0) & (start + count = size)); IF count > 37 THEN count := 37 END; FOR i := start TO start + count - 1 DO got := got + STR(CHR(whole[i])) END
+      ELSE S.Output(s, small, count); FOR i := 0 TO count - 1 DO got := got + STR(CHR(small[i])) END END;
+      S.Sent(s, count)
+    END;
+    ASSERT(got = Fine + "Content-Length: " + Text.FromInt(size) + "\r\n\r\n" + text)
+  END;
+  ASSERT(rests > 5);
+  (* One that does not fit goes with Output. *)
+  Load(Get + "\r\n"); at := 0; WHILE at < wireSize DO S.Feed(s, wire, at, wireSize - at, used, body); INC(at, used) END;
+  ASSERT(S.Reply(s, 200, none, B(Many("x", 101))) = S.Ok); S.Output(s, whole, count); ASSERT(count = LEN(Fine) + 23 + 101); S.Sent(s, LEN(Fine) + 23); ASSERT(~S.Rest(s, small, start, count)); ASSERT(S.Rest(s, whole, start, count) & (start = 0) & (count = 101)); S.Sent(s, 101); ASSERT(S.Step(s) = S.Waiting)
+END CheckBodies;
+
+PROCEDURE main(): INTEGER;
+BEGIN CheckValues; CheckAsking; CheckAnswers; CheckAmbiguous; CheckAnswerLimits; CheckReuse; CheckRequests; CheckRefusals; CheckHeads; CheckPages; CheckRealClients; CheckReplies; CheckOld; CheckKeeping; CheckHeadSizes; CheckDates; CheckBodies
+RETURN 0
+END main;
+END Main.

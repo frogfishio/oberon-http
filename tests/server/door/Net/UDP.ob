@@ -1,0 +1,24 @@
+MODULE Net.UDP;
+(* FOR TESTS ONLY, see Net/TCP.ob: there is no network. *)
+IMPORT IP := Net.IP, IO;
+
+CONST Busy* = IO.Busy; WrongFamily* = 11; TooLarge* = 12;
+
+TYPE Socket* = RECORD family: INTEGER END;
+
+PROCEDURE Bind*(VAR socket: Socket; local: IP.Endpoint): INTEGER;
+BEGIN RETURN IO.Failed END Bind;
+
+PROCEDURE Port*(VAR socket: Socket; VAR port: INTEGER): INTEGER;
+BEGIN RETURN IO.Closed END Port;
+
+PROCEDURE SendTo*(VAR socket: Socket; peer: IP.Endpoint; src: ARRAY OF BYTE; start, count: INTEGER): INTEGER;
+BEGIN RETURN IO.Closed END SendTo;
+
+PROCEDURE ReceiveFrom*(VAR socket: Socket; VAR dst: ARRAY OF BYTE; start, count: INTEGER; VAR peer: IP.Endpoint; VAR n: INTEGER): INTEGER;
+BEGIN n := 0 RETURN IO.Closed END ReceiveFrom;
+
+PROCEDURE Close*(VAR socket: Socket): INTEGER;
+BEGIN RETURN IO.Closed END Close;
+
+END Net.UDP.

@@ -1,0 +1,83 @@
+MODULE Main;
+(* Four times as much from a stranger costs four times as much, and not sixteen times. It counts processor time, so a busy computer
+   changes little. That comes from the C library, so link with --crt -l c on Linux. *)
+IMPORT S := HTTP.ServerProtocol, C := HTTP.ClientProtocol, M := HTTP.Message, Wire := HTTP.Internal.Wire, Bytes, Text;
+
+TYPE Work = PROCEDURE (count: INTEGER): INTEGER; Moment = ARRAY 2 OF INTEGER;   (* seconds and ns *)
+
+VAR wire: ARRAY 65536 OF BYTE; size: INTEGER;
+
+EXTERN "C" PROCEDURE gettime(clock: INT32; VAR time: Moment): INT32 ["clock_gettime"];
+
+(* The processor time of this program in ns. Its clock is number 12 on macOS and 2 on Linux, and each system refuses the other number. *)
+PROCEDURE Used(): INTEGER;
+VAR time: Moment;
+BEGIN IF gettime(12, time) # 0 THEN ASSERT(gettime(2, time) = 0) END
+RETURN 1000000000 * time[0] + time[1]
+END Used;
+
+PROCEDURE Many(piece: STRING; count: INTEGER): STRING;
+VAR text: STRING;
+BEGIN ASSERT(Text.Repeat(piece, count, text))
+RETURN text
+END Many;
+
+PROCEDURE Load(text: STRING);
+VAR i: INTEGER;
+BEGIN size := LEN(text); FOR i := 0 TO size - 1 DO wire[i] := ORD(text[i]) END
+END Load;
+
+(* What it takes to read the request in wire. *)
+PROCEDURE Reading(VAR request: M.Request): INTEGER;
+VAR s: S.Session; setup: S.Setup; from, at, used: INTEGER; body: Bytes.Range;
+BEGIN
+  setup.maxHead := 65536; ASSERT(S.Open(s, setup) = S.Ok); from := Used();
+  WHILE at < size DO S.Feed(s, wire, at, size - at, used, body); ASSERT(used > 0); INC(at, used) END;
+  ASSERT(S.GetRequest(s, request) = S.Ok)
+RETURN Used() - from
+END Reading;
+
+PROCEDURE Path(count: INTEGER): INTEGER;
+VAR request: M.Request; spent: INTEGER;
+BEGIN Load("GET /." + Many("/a", count) + " HTTP/1.1\r\nHost: a.example\r\n\r\n"); spent := Reading(request); ASSERT(LEN(request.path) = 2 * count)
+RETURN spent
+END Path;
+
+PROCEDURE Fields(count: INTEGER): INTEGER;
+VAR request: M.Request; spent: INTEGER;
+BEGIN Load("GET / HTTP/1.1\r\nHost: a.example\r\n" + Many("a:\r\n", count) + "\r\n"); spent := Reading(request); ASSERT(M.Count(request.headers) = count + 1)
+RETURN spent
+END Fields;
+
+(* What it takes to put a request with so many headers together. *)
+PROCEDURE Asking(count: INTEGER): INTEGER;
+VAR c: C.Session; ask: C.Request; i, from: INTEGER; value: STRING;
+BEGIN
+  ask.method := "GET"; ask.host := "a.example"; ask.target := "/"; value := Many("v", 200); C.Open(c); from := Used();
+  FOR i := 1 TO count DO ASSERT(M.Add(ask.headers, "X", value) = M.Ok) END; ASSERT(C.Ask(c, ask) = C.Ok)
+RETURN Used() - from
+END Asking;
+
+(* What it takes to gather a body that arrives in so many pieces of 16 KiB, as the client and the server do. *)
+PROCEDURE Gathering(count: INTEGER): INTEGER;
+VAR data: BYTES; part: Bytes.Range; i, from: INTEGER;
+BEGIN part.count := 16384; from := Used(); FOR i := 1 TO count DO Wire.Append(data, wire, part) END; ASSERT(LEN(data) = count * 16384)
+RETURN Used() - from
+END Gathering;
+
+(* The first time can be out of the common, so up to five attempts. *)
+PROCEDURE Even(work: Work; count: INTEGER): BOOLEAN;
+VAR tries, once: INTEGER; even: BOOLEAN;
+BEGIN WHILE ~even & (tries < 5) DO INC(tries); once := work(count); even := work(4 * count) < 7 * once END
+RETURN even
+END Even;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  ASSERT(Even(Path, 4000));  (* segments *)
+  ASSERT(Even(Fields, 4000));
+  ASSERT(Even(Asking, 1500));  (* headers *)
+  ASSERT(Even(Gathering, 256))  (* a body *)
+RETURN 0
+END main;
+END Main.

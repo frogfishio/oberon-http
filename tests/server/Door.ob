@@ -1,0 +1,97 @@
+MODULE Main;
+(* The door of HTTP.Server, without a network: tests/server/door has a Net.TCP whose visitors exist only in the program. Who hangs up before he
+   is let in costs the others nothing. When the system has no room the server makes some, says so once, and rests. *)
+IMPORT V := HTTP.Server, TCP := Net.TCP, Text;
+
+CONST Needed = TCP.IsDoor;   (* no IsDoor? This test needs the modules in tests/server/door, see README, Running the tests *)
+      Page = "GET / HTTP/1.1\r\nHost: localhost:8080\r\n\r\n";
+
+VAR s: V.Server; r: V.Request; refusal: V.Refusal;
+
+PROCEDURE Serve;
+VAR nothing: BYTES;
+BEGIN ASSERT(V.Next(s, 5000, r) = V.Ok); ASSERT(V.Reply(s, r, 200, "", nothing) = V.Ok)
+END Serve;
+
+(* Guest 1 has had his answer, rests, and would have to make room. *)
+PROCEDURE Open;
+VAR o: V.Options;
+BEGIN
+  V.Defaults(o); ASSERT(V.Open(s, 8080, o) = V.Ok); TCP.Lack(TCP.Nothing);
+  TCP.Come(1, Page); Serve; ASSERT(V.Next(s, 0, r) = V.TimedOut); ASSERT(TCP.IsIn(1) & Text.StartsWith(TCP.Heard(1), "HTTP/1.1 200 "));
+  ASSERT(TCP.Probes() = 0);             (* the usual way asks the system for nothing *)
+  TCP.Lack(TCP.Nothing)
+END Open;
+
+PROCEDURE Close;
+BEGIN
+  ASSERT(TCP.Unclosed() = 1);           (* only what the server waits with *)
+  ASSERT(V.Close(s, 0) = V.Ok); ASSERT(TCP.Unclosed() = 0)
+END Close;
+
+(* So many hang up, and guest 2 stands behind them. *)
+PROCEDURE Leavers(count: INTEGER);
+BEGIN
+  Open; TCP.Leave(count); TCP.Come(2, Page); Serve; ASSERT(TCP.IsIn(2));
+  ASSERT(TCP.rests = 0);                (* nobody waited for them *)
+  ASSERT(TCP.IsIn(1));                  (* nobody went for them *)
+  ASSERT(~V.NextRefusal(s, refusal));   (* no log speaks of them *)
+  ASSERT(TCP.Probes() = count); Close
+END Leavers;
+
+(* Nobody comes in for a long time. *)
+PROCEDURE Many;
+BEGIN
+  Open; TCP.Leave(300); TCP.Come(2, ""); WHILE ~TCP.IsIn(2) & (TCP.rests < 5) DO ASSERT(V.Next(s, 10, r) = V.TimedOut) END;
+  ASSERT(TCP.rests = 2); (* a rest for each 129 *) Close
+END Many;
+
+(* Twelve come together. Each needs a line that is not in use, or Accept refuses and he has to wait for another turn. *)
+PROCEDURE Crowd;
+VAR i: INTEGER;
+BEGIN
+  Open; FOR i := 2 TO 13 DO TCP.Come(i, "") END; ASSERT(V.Next(s, 0, r) = V.TimedOut);
+  FOR i := 1 TO 13 DO ASSERT(TCP.IsIn(i)) END;   (* all in one turn *)
+  ASSERT((TCP.asked = 13) & (TCP.Probes() = 0)); Close
+END Crowd;
+
+(* Two rows, between which nobody was there, are not one long row. *)
+PROCEDURE Twice;
+BEGIN
+  Open; TCP.Leave(100); ASSERT(V.Next(s, 0, r) = V.TimedOut); ASSERT(TCP.Waiting() = 0); ASSERT(V.Next(s, 0, r) = V.TimedOut);
+  TCP.Leave(100); TCP.Come(2, Page); Serve; ASSERT(TCP.rests = 0); (* two rows *) Close
+END Twice;
+
+(* The others have their turn after 128, also if somebody came in between. *)
+PROCEDURE Turns;
+BEGIN
+  Open; TCP.Leave(100); TCP.Come(2, ""); TCP.Leave(100); TCP.Come(3, Page);
+  ASSERT(V.Next(s, 0, r) = V.TimedOut); ASSERT(TCP.IsIn(2) & (TCP.asked = 129));   (* 128 and guest 2 *)
+  Serve; ASSERT(TCP.IsIn(3) & (TCP.rests = 0)); Close
+END Turns;
+
+(* Four stand there while the system has no room, for more than half a second. The server knows after most calls of Accept. *)
+PROCEDURE NoRoom(why, most, left: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  Open; TCP.Lack(why); FOR i := 2 TO 5 DO TCP.Come(i, Page) END;
+  WHILE TCP.IsIn(1) & (TCP.asked < 10000) DO ASSERT(V.Next(s, 0, r) = V.TimedOut) END;
+  ASSERT(TCP.asked = most);             (* it knew soon, but not too soon *)
+  ASSERT(~TCP.IsIn(1));                 (* he made room *)
+  ASSERT(V.Next(s, 0, r) = V.TimedOut); ASSERT(TCP.rests = 1);   (* the server looks away *)
+  ASSERT(TCP.Waiting() = left);         (* so the others keep their place *)
+  ASSERT(V.NextRefusal(s, refusal) & (refusal.code = 0) & Text.StartsWith(refusal.why, "the system let nobody else in beside "));
+  IF why # TCP.UsedUp THEN
+    ASSERT(V.Next(s, 500, r) = V.TimedOut); ASSERT(TCP.asked <= 8 * (most + 1));   (* it rests, and does not ask without end *)
+    ASSERT(~V.NextRefusal(s, refusal))  (* it says so once *)
+  END;
+  TCP.Lack(TCP.Nothing); Serve; ASSERT(~V.NextRefusal(s, refusal)); Close
+END NoRoom;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Leavers(1); Leavers(100); Leavers(128); Crowd; Twice; Turns;
+  NoRoom(TCP.Kept, 1, 4); NoRoom(TCP.UsedUp, 1, 3); NoRoom(TCP.NoMemory, 129, 4); NoRoom(TCP.Flickers, 1, 4); Many
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,105 @@
+(* The connection of the scripted server: plain, or with TLS from Protect on. *)
+MODULE Line;
+IMPORT Diary, Sockets, Forge, Tunnel, Certificates := TLS.Certificates, TCP := Net.TCP, Text;
+
+CONST
+  (* What the server shows. The names are near.example, far.example and localhost, the addresses 127.0.0.1 and ::1. *)
+  Right* = 0; Expired* = 1; Others* = 2; Unknown* = 3; Old* = 4; Stolen* = 5;
+
+  Day = 86400; Root = 100;
+
+VAR p: Tunnel.Server; isSecure, isOver: BOOLEAN; early: BYTES; certificates: ARRAY 4 OF BYTES;
+
+(* The certificate that the tests trust. *)
+PROCEDURE Authority*(): BYTES;
+VAR s: Forge.Spec;
+BEGIN Forge.Authority(s, "Root", Root, "Root", Root); s.from := Certificates.Now() - 2 * Day; s.until := s.from + 4 * Day
+RETURN Forge.Issue(s)
+END Authority;
+
+PROCEDURE Certificate(kind: INTEGER): BYTES;
+VAR s: Forge.Spec;
+BEGIN
+  Forge.Leaf(s); s.from := Certificates.Now() - Day; s.until := s.from + 2 * Day;
+  s.names := Forge.DNS("near.example") + Forge.DNS("far.example") + Forge.DNS("localhost") + Forge.IP("7F000001") + Forge.IP("00000000000000000000000000000001");
+  IF kind = Expired THEN s.until := s.from + Day - 3600 ELSIF kind = Others THEN s.names := Forge.DNS("other.example") + Forge.IP("7F000002") ELSIF kind = Unknown THEN s.issuer := "Nobody"; s.signer := 101 END
+RETURN Forge.Issue(s)
+END Certificate;
+
+(* Make them all. On a busy computer that takes seconds, which are not those of a client that waits. *)
+PROCEDURE Prepare*;
+VAR kind: INTEGER;
+BEGIN FOR kind := Right TO Unknown DO certificates[kind] := Certificate(kind) END
+END Prepare;
+
+(* One record from the client goes into p. FALSE at the end of the stream. *)
+PROCEDURE Next(VAR client: TCP.Stream): BOOLEAN;
+VAR head, body: BYTES;
+BEGIN
+  head := Sockets.Read(client, 5); IF LEN(head) = 5 THEN body := Sockets.Read(client, 256 * head[3] + head[4]); Tunnel.Take(p, head + body) END
+RETURN LEN(head) = 5
+END Next;
+
+PROCEDURE Make(letters: STRING): BYTES;
+VAR all: BYTES; i: INTEGER;
+BEGIN FOR i := 0 TO LEN(letters) - 1 DO all := all + Tunnel.Make(p, letters[i]) END
+RETURN all
+END Make;
+
+(* The next connection begins. *)
+PROCEDURE Fresh*;
+VAR none: BYTES;
+BEGIN isSecure := FALSE; isOver := FALSE; early := none
+END Fresh;
+
+(* The handshake, and a ticket that nobody asked for. This is the name that the client wants, what it speaks, and how it took the certificate: "near.example http/1.1 ok". *)
+PROCEDURE Protect*(VAR client: TCP.Stream; kind: INTEGER): BYTES;
+VAR name, spoken: STRING; at, shown: INTEGER; going: BOOLEAN; part: BYTES;
+BEGIN
+  IF kind <= Unknown THEN shown := kind END; Tunnel.Defaults(p); p.chain := Tunnel.Entry(certificates[shown]); p.noVersion := kind = Old; IF kind = Stolen THEN p.key := 2 END;
+  going := TRUE; WHILE going & (p.hellos = 0) DO going := Next(client) END; ASSERT(going); Diary.Note("hello");
+  ASSERT(Text.Decode(p.host, name, at) = 0); IF LEN(p.protocols) > 3 THEN part := Tunnel.Part(p.protocols, 3, LEN(p.protocols) - 3); ASSERT(Text.Decode(part, spoken, at) = 0); p.protocol := part END;
+  IF kind = Old THEN going := Sockets.Write(client, Make("H")) ELSE going := Sockets.Write(client, Make("HECVF")) END;
+  Diary.Note("sent"); WHILE going & ~p.finished & (p.alert < 0) DO going := Next(client) END;
+  Diary.Note("answered"); name := name + " " + spoken;
+  IF p.finished THEN isSecure := TRUE; ASSERT(Sockets.Write(client, Make("T"))); name := name + " ok" ELSE name := name + " alert " + Text.FromInt(p.alert) END
+RETURN Text.Encode(name)
+END Protect;
+
+(* As Sockets.Read. *)
+PROCEDURE Read*(VAR client: TCP.Stream; count: INTEGER): BYTES;
+VAR data, none: BYTES;
+BEGIN
+  IF ~isSecure THEN data := Sockets.Read(client, count)
+  ELSE
+    WHILE ~isOver & (LEN(early) < count) DO isOver := ~Next(client); early := early + p.said; p.said := none END;
+    IF LEN(early) <= count THEN data := early; early := none ELSE data := Tunnel.Part(early, 0, count); early := Tunnel.Part(early, count, LEN(early) - count) END
+  END
+RETURN data
+END Read;
+
+PROCEDURE Write*(VAR client: TCP.Stream; data: BYTES): BOOLEAN;
+VAR at: INTEGER; good: BOOLEAN;
+BEGIN
+  IF ~isSecure THEN good := Sockets.Write(client, data)
+  ELSE
+    good := TRUE;
+    WHILE good & (at < LEN(data)) DO
+      IF LEN(data) - at > 16000 THEN p.data := Tunnel.Part(data, at, 16000) ELSE p.data := Tunnel.Part(data, at, LEN(data) - at) END;
+      INC(at, LEN(p.data)); good := Sockets.Write(client, Make("D"))
+    END
+  END
+RETURN good
+END Write;
+
+(* The server says that it sends nothing more, as TLS wants it. *)
+PROCEDURE End*(VAR client: TCP.Stream);
+VAR ignored: BOOLEAN;
+BEGIN ASSERT(isSecure); ignored := Sockets.Write(client, Make("N"))
+END End;
+
+PROCEDURE Forget*;
+VAR none: Tunnel.Server;
+BEGIN Fresh; p := none; Forge.Forget
+END Forget;
+END Line.

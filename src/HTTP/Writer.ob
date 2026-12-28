@@ -1,0 +1,163 @@
+MODULE HTTP;
+IMPORT IO, Bytes, B := IO.Buffered;
+
+CONST
+  (** A Writer cannot do this now: the answer before is not all sent, the head is open, or it is closed already. *)
+  BadState* = 42;
+  (** The body has more or fewer bytes than its head announces, or the answer can have none. *)
+  LengthMismatch* = 43;
+  Idle = 0; Building = 1; Streaming = 2; Ending = 3; SentState = 4;
+  FixedMode = 1; ChunkMode = 2; EmptyMode = 3; HeadMode = 4; OpenMode = 5;
+  KeepAliveName = 14; ProxyConnectionName = 15;
+
+(** Writes one answer after the other. Call StartFixed, StartChunked, StartEmpty, StartHead or StartOpen, then AddHeader as
+    often as you need, EndHeaders, Write until the body is out, and EndResponse. Whenever something is pending, take it away
+    with Pull, Drain, or Peek and Skip, and send it. A variable that was never used is ready. *)
+TYPE Writer* = RECORD
+  data: ARRAY MaxOut OF BYTE;
+  state, mode, used, offset, remaining, reserved: INTEGER;
+  close: BOOLEAN
+END;
+
+(* In a procedure of its own, because an array inside a record on the heap is checked again for each byte. *)
+PROCEDURE Put(VAR dst: ARRAY OF BYTE; at: INTEGER; src: ARRAY OF BYTE; start, count: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO count - 1 DO dst[at + i] := src[start + i] END
+END Put;
+
+PROCEDURE PutByte(VAR w: Writer; ch: INTEGER);
+BEGIN w.data[w.used] := ch; INC(w.used) END PutByte;
+
+PROCEDURE Digits(value, base: INTEGER): INTEGER;
+VAR size: INTEGER;
+BEGIN
+  size := 1;
+  WHILE value >= base DO value := value DIV base; INC(size) END;
+  RETURN size
+END Digits;
+
+PROCEDURE PutNumber(VAR w: Writer; value, base: INTEGER);
+VAR i, d: INTEGER;
+BEGIN
+  INC(w.used, Digits(value, base));
+  i := w.used;
+  REPEAT
+    DEC(i); d := value MOD base; value := value DIV base;
+    IF d < 10 THEN w.data[i] := 48 + d ELSE w.data[i] := 87 + d END
+  UNTIL value = 0
+END PutNumber;
+
+PROCEDURE Start(VAR w: Writer; mode, status, length: INTEGER; close: BOOLEAN): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF (w.state # Idle) & (w.state # SentState) THEN code := BadState
+  ELSIF (status < 200) OR (status > 599) OR (length < 0) THEN code := InvalidRange
+  ELSIF (status = 205) OR ((mode = EmptyMode) # ((status = 204) OR (status = 304))) THEN
+    code := Unsupported
+  ELSE code := BeginHead(w, mode, status, length, close)
+  END;
+  RETURN code
+END Start;
+
+(** Begin an answer with a body of exactly length bytes. close says that the connection ends after it. The status is a code
+    from 200 to 599. IO.Ok, BadState if the answer before is not all sent, InvalidRange for the code or the length, or
+    Unsupported: 205 is not possible, and 204 and 304 need StartEmpty. *)
+PROCEDURE StartFixed*(VAR w: Writer; status, length: INTEGER; close: BOOLEAN): INTEGER;
+BEGIN RETURN Start(w, FixedMode, status, length, close) END StartFixed;
+
+(** Begin an answer whose length you do not know yet. The body goes out in chunks, which a client of HTTP/1.0 cannot read: use
+    StartOpen for it, see IsOld. The results are those of StartFixed. *)
+PROCEDURE StartChunked*(VAR w: Writer; status: INTEGER; close: BOOLEAN): INTEGER;
+BEGIN RETURN Start(w, ChunkMode, status, 0, close) END StartChunked;
+
+(** Begin an answer with the code 204 or 304, which never have a body. Any other code is Unsupported here: use StartFixed with
+    the length 0. *)
+PROCEDURE StartEmpty*(VAR w: Writer; status: INTEGER; close: BOOLEAN): INTEGER;
+BEGIN RETURN Start(w, EmptyMode, status, 0, close) END StartEmpty;
+
+(** Begin the answer to a HEAD request. length is that of the body which GET would give. Write no body after it. The results
+    are those of StartFixed. *)
+PROCEDURE StartHead*(VAR w: Writer; status, length: INTEGER; close: BOOLEAN): INTEGER;
+BEGIN RETURN Start(w, HeadMode, status, length, close) END StartHead;
+
+(** Begin an answer whose body ends with the connection, for a client of HTTP/1.0 that knows no chunks. It cannot tell whether
+    the body is whole. The results are those of StartFixed. *)
+PROCEDURE StartOpen*(VAR w: Writer; status: INTEGER): INTEGER;
+BEGIN RETURN Start(w, OpenMode, status, 0, TRUE) END StartOpen;
+
+(** How many bytes wait to be taken. 0 while the head is still being made: it can only be sent when EndHeaders has completed
+    it. *)
+PROCEDURE Pending*(w: Writer): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := 0;
+  IF (w.state = Streaming) OR (w.state = Ending) THEN n := w.used - w.offset END;
+  RETURN n
+END Pending;
+
+(** Whether the whole answer was taken. Then the next one may start. *)
+PROCEDURE Sent*(w: Writer): BOOLEAN;
+BEGIN RETURN w.state = SentState END Sent;
+
+(** Copy up to count pending bytes to dst, from dst[start] on, and leave them there. n says how many. The same bytes come
+    again until Skip says that they are gone. IO.Ok, IO.WouldBlock if nothing is pending, IO.End after the whole answer,
+    BadState before EndHeaders, or InvalidRange. *)
+PROCEDURE Peek*(w: Writer; VAR dst: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  n := 0;
+  IF ~Bytes.ValidRange(LEN(dst), start, count) THEN code := InvalidRange
+  ELSIF (w.state = Idle) OR (w.state = Building) THEN code := BadState
+  ELSIF w.state = SentState THEN code := IO.End
+  ELSIF Pending(w) = 0 THEN code := IO.WouldBlock
+  ELSE
+    n := Pending(w); IF count < n THEN n := count END;
+    Put(dst, start, w.data, w.offset, n); code := IO.Ok
+  END;
+  RETURN code
+END Peek;
+
+(** Say that the connection has taken the first count pending bytes. IO.Ok, or InvalidRange if there are not so many. *)
+PROCEDURE Skip*(VAR w: Writer; count: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF (count < 0) OR (count > Pending(w)) THEN code := InvalidRange
+  ELSE
+    INC(w.offset, count); code := IO.Ok;
+    IF (w.offset = w.used) & (w.state = Ending) THEN w.state := SentState END
+  END;
+  RETURN code
+END Skip;
+
+(** Take up to count pending bytes away and put them into dst, from dst[start] on. n says how many. They are yours now: keep
+    them until the connection has taken all of them. The results are those of Peek. *)
+PROCEDURE Pull*(VAR w: Writer; VAR dst: ARRAY OF BYTE; start, count: INTEGER;
+                VAR n: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := Peek(w, dst, start, count, n);
+  IF code = IO.Ok THEN code := Skip(w, n) END;
+  RETURN code
+END Pull;
+
+(** Move pending bytes into a ring buffer of IO.Buffered with its storage, as much as fits in one piece. n says how many.
+    IO.Ok, IO.WouldBlock if nothing is pending or the buffer is full, IO.End after the whole answer, BadState before
+    EndHeaders, or InvalidRange if storage is not that of the buffer. *)
+PROCEDURE Drain*(VAR w: Writer; VAR output: B.Buffer; VAR storage: ARRAY OF BYTE;
+                 VAR n: INTEGER): INTEGER;
+VAR part: Bytes.Range; code: INTEGER;
+BEGIN
+  n := 0;
+  IF LEN(storage) # B.Pending(output) + B.Available(output) THEN code := InvalidRange
+  ELSIF (w.state = Idle) OR (w.state = Building) THEN code := BadState
+  ELSIF w.state = SentState THEN code := IO.End
+  ELSE
+    code := B.Writable(output, part);
+    IF code = IO.Ok THEN
+      code := Pull(w, storage, part.start, part.count, n);
+      IF code = IO.Ok THEN ASSERT(B.Commit(output, n)) END
+    END
+  END;
+  RETURN code
+END Drain;
+END HTTP.

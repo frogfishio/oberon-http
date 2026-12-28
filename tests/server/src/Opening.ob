@@ -1,0 +1,97 @@
+MODULE Opening;
+(* Where the server listens, what Open refuses, and how it ends. *)
+IMPORT V := HTTP.Server, TCP := Net.TCP, IP := Net.IP, IO, Kit, Text;
+
+VAR host: STRING;
+
+PROCEDURE Refuses(o: V.Options): BOOLEAN;
+VAR s: V.Server;
+RETURN (V.Open(s, 0, o) = V.InvalidRange) & (V.Port(s) = 0)
+END Refuses;
+
+PROCEDURE Hosts(network: BOOLEAN; hosts: STRING): BOOLEAN;
+VAR o: V.Options;
+BEGIN V.Defaults(o); o.allowNetwork := network; o.hosts := hosts
+RETURN Refuses(o)
+END Hosts;
+
+PROCEDURE Options;
+VAR o, blank: V.Options; s, copy: V.Server; r: V.Request;
+BEGIN
+  ASSERT(Refuses(blank)); V.Defaults(o); o.maxBody := -1; ASSERT(Refuses(o)); V.Defaults(o); o.maxHead := 0; ASSERT(Refuses(o)); o.maxHead := 65537; ASSERT(Refuses(o)); V.Defaults(o); o.maxConnections := 0; ASSERT(Refuses(o)); V.Defaults(o); o.headMillis := 0; ASSERT(Refuses(o)); V.Defaults(o); o.bodyMillis := 0; ASSERT(Refuses(o)); V.Defaults(o); o.answerMillis := 0; ASSERT(Refuses(o)); V.Defaults(o); o.writeMillis := 0; ASSERT(Refuses(o)); V.Defaults(o); o.idleMillis := 9999999999; ASSERT(Refuses(o)); V.Defaults(o); o.leastRate := 0; ASSERT(Refuses(o)); o.leastRate := 1000000001; ASSERT(Refuses(o));
+  V.Defaults(o); o.origins := "https://tide.example/"; ASSERT(Refuses(o)); o.origins := "tide.example"; ASSERT(Refuses(o)); o.origins := "http://a null"; ASSERT(Refuses(o)); o.origins := "http://a *"; ASSERT(Refuses(o)); o.origins := "http://a self"; ASSERT(Refuses(o));
+  (* Open to the network, a server has to say what it is called. *)
+  ASSERT(Hosts(TRUE, "")); ASSERT(Hosts(TRUE, " ")); ASSERT(Hosts(FALSE, "http://tide.example")); ASSERT(Hosts(FALSE, "a *")); ASSERT(Hosts(FALSE, "a,b"));
+  V.Defaults(o); ASSERT(V.Open(s, -1, o) = V.InvalidRange); ASSERT(V.Open(s, 65536, o) = V.InvalidRange);
+  ASSERT(V.Next(s, 10, r) = V.Closed); ASSERT(V.Reply(s, r, 200, "", Kit.Encode("")) = V.Closed); ASSERT(V.Close(s, 10) = V.Closed);
+  ASSERT(V.Open(s, 0, o) = V.Ok); ASSERT(V.Open(s, 0, o) = V.InvalidState); ASSERT(V.Next(s, -1, r) = V.InvalidRange); ASSERT(V.Next(s, 0, r) = V.TimedOut); ASSERT(V.Close(s, -1) = V.InvalidRange); copy := s; ASSERT(V.Port(copy) = V.Port(s)); ASSERT(V.Close(copy, 0) = V.Ok); ASSERT(V.Next(s, 10, r) = V.Closed); ASSERT(V.Port(s) = 0); ASSERT(V.Open(s, 0, o) = V.Ok); ASSERT(V.Close(s, 0) = V.Ok)
+END Options;
+
+PROCEDURE Listen(VAR l: TCP.Listener; address: STRING; port: INTEGER): INTEGER;
+VAR a: IP.Address; place: IP.Endpoint; taken: INTEGER;
+BEGIN ASSERT(IP.Parse(address, a) & IP.MakeEndpoint(a, port, place)); ASSERT(TCP.Listen(l, place, 8) = IO.Ok); ASSERT(TCP.Port(l, taken) = IO.Ok)
+RETURN taken
+END Listen;
+
+(* Open to the network, found at this address too, and the same rules hold for whoever comes in there. *)
+PROCEDURE Everywhere(address: STRING);
+CONST No = "HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\n" + Kit.Shut + "\r\n"; Yes = Kit.Fine + "Content-Length: 0\r\n\r\n";
+VAR o: V.Options; port: INTEGER;
+BEGIN
+  V.Defaults(o); o.allowNetwork := TRUE; o.hosts := "*"; Kit.Open(o); ASSERT(Kit.DialAt(0, address, V.Port(Kit.s))); Kit.Say(0, "GET /any HTTP/1.1\r\nHost: a\r\n\r\n"); ASSERT(Kit.Await() = "GET /any "); Kit.Reply(""); ASSERT(Kit.Hears(0, Yes)); Kit.Close;
+  o.hosts := "tide.example"; Kit.Open(o); port := V.Port(Kit.s); ASSERT(Kit.DialAt(0, address, port)); Kit.Say(0, "GET /name HTTP/1.1\r\nHost: tide.example\r\n\r\n"); ASSERT(Kit.Await() = "GET /name "); Kit.Reply(""); ASSERT(Kit.Hears(0, Yes));
+  Kit.Say(0, "GET / HTTP/1.1\r\nHost: localhost:" + Text.FromInt(port) + "\r\n\r\n"); ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = No); ASSERT(Kit.DialAt(0, address, port)); Kit.Say(0, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"); ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = No); Kit.Close
+END Everywhere;
+
+(* Whether another program could listen there. *)
+PROCEDURE IsFree(address: STRING; port: INTEGER): BOOLEAN;
+VAR l: TCP.Listener; a: IP.Address; place: IP.Endpoint; free: BOOLEAN;
+BEGIN ASSERT(IP.Parse(address, a) & IP.MakeEndpoint(a, port, place)); free := TCP.Listen(l, place, 8) = IO.Ok; IF free THEN ASSERT(TCP.CloseListener(l) = IO.Ok) END
+RETURN free
+END IsFree;
+
+(* Open to the network it has two listeners, one for each kind of address, also on Linux. *)
+PROCEDURE Both;
+VAR s: V.Server; o: V.Options;
+BEGIN
+  V.Defaults(o); o.allowNetwork := TRUE; o.hosts := "*"; ASSERT(V.Open(s, 0, o) = V.Ok);
+  ASSERT(~IsFree("0.0.0.0", V.Port(s))); ASSERT(~IsFree("::", V.Port(s)));
+  ASSERT(Kit.DialAt(0, "127.0.0.1", V.Port(s))); ASSERT(Kit.DialAt(1, "::1", V.Port(s))); Kit.Hang(0); Kit.Hang(1); ASSERT(V.Close(s, 0) = V.Ok)
+END Both;
+
+(* Another program has the port, at one address or both. *)
+PROCEDURE Taken;
+VAR l, six: TCP.Listener; s, t: V.Server; o: V.Options; port, i: INTEGER;
+BEGIN
+  V.Defaults(o);
+  FOR i := 1 TO 2 DO
+    (* Linux has 127.0.0.2 too, and it leads to a server that listens everywhere. macOS does not answer there. *)
+    IF i = 1 THEN ASSERT(V.Open(s, 0, o) = V.Ok); ASSERT(~Kit.DialAt(0, "127.0.0.2", V.Port(s))); ASSERT(V.Close(s, 0) = V.Ok) END; port := Listen(l, "127.0.0.1", 0); ASSERT(V.Open(s, port, o) = V.PortTaken); ASSERT(V.Port(s) = 0); ASSERT(TCP.CloseListener(l) = IO.Ok);
+    port := Listen(six, "::1", 0); ASSERT(V.Open(s, port, o) = V.PortTaken); ASSERT(TCP.CloseListener(six) = IO.Ok);
+    ASSERT(V.Open(s, port, o) = V.Ok); ASSERT(V.Port(s) = port); ASSERT(V.Open(t, port, o) = V.PortTaken); ASSERT(V.Close(s, 0) = V.Ok);
+    o.allowNetwork := TRUE; o.hosts := "*"
+  END;
+  (* One that the system keeps for itself, if it does so here. *)
+  V.Defaults(o); i := V.Open(s, 81, o); ASSERT((i = V.NotAllowed) OR (i = V.PortTaken) OR (i = V.Ok)); IF i = V.Ok THEN ASSERT(V.Close(s, 0) = V.Ok) END; o.allowNetwork := TRUE; o.hosts := "*";
+  (* Another program that listens everywhere, for one kind of address. *)
+  port := Listen(l, "0.0.0.0", 0); ASSERT(V.Open(s, port, o) = V.PortTaken); ASSERT(TCP.CloseListener(l) = IO.Ok); port := Listen(l, "::", 0); ASSERT(V.Open(s, port, o) = V.PortTaken); ASSERT(TCP.CloseListener(l) = IO.Ok); ASSERT(V.Open(s, port, o) = V.Ok); ASSERT(V.Close(s, 0) = V.Ok);
+  Everywhere("127.0.0.1"); Everywhere("::1")
+END Taken;
+
+(* What becomes of the clients. *)
+PROCEDURE Ending;
+VAR o: V.Options; s: V.Server; port, i: INTEGER; r: V.Request; big: STRING;
+BEGIN
+  V.Defaults(o); Kit.Open(o); s := Kit.s; port := V.Port(s); host := "Host: localhost:" + Text.FromInt(port) + "\r\n";
+  FOR i := 0 TO 4 DO Kit.Dial(i) END; Kit.Say(1, "GET /half"); Kit.Say(2, "GET /given HTTP/1.1\r\n" + host + "\r\n"); ASSERT(Kit.Await() = "GET /given "); r := Kit.request; Kit.Rest(20);
+  Kit.Say(3, "GET /big HTTP/1.1\r\n" + host + "\r\n"); ASSERT(Kit.Await() = "GET /big "); big := Kit.Many("a", 100000); Kit.Reply(big); Kit.Begin; ASSERT(V.Close(s, 300) = V.Ok); ASSERT(Kit.Took() < 5000);
+  ASSERT(~Kit.DialAt(9, "127.0.0.1", port)); FOR i := 0 TO 4 DO Kit.HearAll(i) END;
+  ASSERT(Kit.Taken(0) = ""); ASSERT(Kit.Taken(1) = ""); ASSERT(Kit.Taken(2) = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n" + Kit.Shut + "\r\n"); ASSERT(Text.EndsWith(Kit.Taken(3), big)); ASSERT(V.Reply(s, r, 200, "", Kit.Encode("")) = V.Closed);
+  (* The port is free at once. *)
+  ASSERT(V.Open(s, port, o) = V.Ok); ASSERT(V.Close(s, 0) = V.Ok)
+END Ending;
+
+PROCEDURE Run*;
+BEGIN Options; Both; Taken; Ending; ASSERT(V.Describe(V.PortTaken) = "another program listens at this port, at 127.0.0.1 or at ::1")
+END Run;
+END Opening.

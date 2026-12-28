@@ -1,0 +1,50 @@
+MODULE Main;
+(* HTTP.Client with a body that the server takes slowly or not at all. With the stand-in for Net.TCP in tests/client/stdlib, which takes only so
+   much at a time: with sockets alone a body has to be larger than what the system holds for a connection, and that can be tens of megabytes.
+   And what the server does with a kept connection that nobody uses, because the stand-in can tell when that has arrived. *)
+IMPORT C := HTTP.Client, Kept, Kit, Peer, TCP := Net.TCP, Process, Text;
+
+CONST Needed = TCP.StandIn;   (* no StandIn? This test needs the module Net.TCP from tests/client/stdlib, see README, Running the tests *)
+      Size = 1200000;
+
+VAR answer: C.Answer; big: BYTES;
+
+(* The way out counts too: 100000 bytes in each quarter of a second, with a second for the call. A busy computer may stand still for as long. So up to
+   five attempts: a client that gives up too early does it each time. *)
+PROCEDURE Steady;
+VAR c: C.Client; options: C.Options; status, tries: INTEGER;
+
+  PROCEDURE Again(): BOOLEAN;
+  VAR again: BOOLEAN;
+  BEGIN INC(tries); again := (status # C.Ok) & (tries < 5); IF again THEN C.Close(c); Peer.Settle END
+  RETURN again
+  END Again;
+
+BEGIN
+  options := Kit.options; options.timeoutMillis := 1000; options.leastRate := 1000;
+  REPEAT
+    Peer.Accept; Peer.HearHead; Peer.Hear(Size); Peer.Say(Kit.Page("200 OK", "", "all")); Peer.HearAll; Peer.Go;
+    ASSERT(C.Open(c, options) = C.Ok); Kit.Begin; TCP.Narrow(100000, 250); status := C.Post(c, Kit.base, "a/b", big, answer); TCP.Widen
+  UNTIL ~Again();
+  ASSERT(Kit.Gave(status, C.Ok)); ASSERT(Kit.Took(2400, 60000)); ASSERT(Kit.Is(answer, 200, "all")); C.Close(c); Peer.Settle
+END Steady;
+
+PROCEDURE Stuck;
+VAR c: C.Client; options: C.Options; status: INTEGER;
+BEGIN
+  options := Kit.options; options.timeoutMillis := 1000; ASSERT(C.Open(c, options) = C.Ok);
+  Peer.Accept; Peer.HearHead; Peer.Pause(3000); Peer.Go; TCP.Narrow(100000, 0); status := C.Post(c, Kit.base, "a/b", big, answer); TCP.Widen; ASSERT(status = C.OutcomeUnknown); C.Close(c); Peer.Settle;
+  (* A server that refuses a large body before its end and reads no more. *)
+  Kit.Open(c); Peer.Accept; Peer.HearHead; Peer.Say(Kit.Page("413 Too large", "", "no")); Peer.Pause(500); Peer.Go;
+  TCP.Narrow(100000, 0); status := C.Post(c, Kit.base, "a/b", big, answer); TCP.Widen; ASSERT(status = C.Ok); ASSERT(Kit.Is(answer, 413, "no")); Peer.Settle;
+  Peer.Accept; Kit.Answer(Kit.Page("200 OK", "", "after")); Peer.Go; ASSERT(C.Get(c, Kit.base, answer) = C.Ok); ASSERT(Kit.Is(answer, 200, "after")); C.Close(c)
+END Stuck;
+
+PROCEDURE main(): INTEGER;
+VAR arg: STRING; port, at: INTEGER;
+BEGIN
+  IF Process.ArgumentCount() = 1 THEN ASSERT(Process.Argument(0, arg) = Process.Ok); ASSERT(Text.ParseInt(arg, port, at) = 0); Peer.Work(port)
+  ELSE Peer.Start; Kit.Settings; big := Text.Encode(Kit.Many("0123456789", Size DIV 10)); Kept.Unused(TCP.Comes); Steady; Stuck; Peer.Stop END
+RETURN 0
+END main;
+END Main.

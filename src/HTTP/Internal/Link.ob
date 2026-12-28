@@ -1,0 +1,127 @@
+(** Internal, and may change in any version: what Client makes of a URL and of a Location header. A server, a path, and the text in between that people
+   and servers do not write as strictly as RFC 3986 wants it. What comes out is strict. *)
+MODULE HTTP.Internal.Link;
+IMPORT Flat := HTTP.Internal.Flat, HTTP, M := HTTP.Message, URI, Bytes, Text;
+
+CONST
+  Ok* = M.Ok; InvalidUrl* = M.InvalidUrl; Unsupported* = M.Unsupported; TooLarge* = M.TooLarge;
+  NotEncrypted* = M.NotEncrypted; Corrupt* = M.Corrupt;
+  Room = HTTP.MaxHead;            (* bytes in a URL. A longer one fits into no head that this library can read *)
+
+TYPE Place* = RECORD
+  url*: STRING;                   (* all of it, escaped, without the part after # *)
+  isSecure*: BOOLEAN;             (* https *)
+  name*: STRING;                  (* "tide.example", "::1" *)
+  port*: INTEGER;
+  host*: STRING;                  (* for the header Host: with the port, unless it is the usual one *)
+  target*: STRING                 (* "/a%20b?day=1" *)
+END;
+
+(* How far the scheme and the server go. The rest is a path, a query or nothing. *)
+PROCEDURE Server(raw: BYTES; count: INTEGER): INTEGER;
+VAR i: INTEGER; hasServer: BOOLEAN;
+
+  PROCEDURE Skip;
+  BEGIN WHILE (i < count) & (raw[i] # 47) & (raw[i] # 63) DO INC(i) END
+  END Skip;
+
+BEGIN
+  Skip; hasServer := FALSE;
+  IF i + 1 < count THEN hasServer := (raw[i] = 47) & (raw[i + 1] = 47) & ((i = 0) OR (raw[i - 1] = 58)) END;
+  IF hasServer THEN INC(i, 2); Skip ELSE i := 0 END
+RETURN i
+END Server;
+
+(* Escape what is often left as it is: [ ] | ^ in the path, and also ` { } and the backslash in the query. If the text
+   comes from a server, also blanks and bytes from 128 on. A backslash in the path stays, and is refused later: some take
+   it for a slash. So do all others that do not belong into a URL. The part after # is for the caller only. *)
+PROCEDURE Tidy(raw: BYTES; isForeign: BOOLEAN; VAR strict: ARRAY OF BYTE; VAR count: INTEGER): BOOLEAN;
+VAR i, b, stop: INTEGER; inQuery, fits: BOOLEAN;
+
+  PROCEDURE Put(b: INTEGER);
+  BEGIN fits := fits & (count < LEN(strict)); IF fits THEN strict[count] := b; INC(count) END
+  END Put;
+
+  PROCEDURE Digit(d: INTEGER): INTEGER;
+  RETURN d + 48 + 7 * ORD(d > 9)   (* LIMITS.md#fixed-by-the-standards *)
+  END Digit;
+
+  PROCEDURE NeedsEscape(b: INTEGER): BOOLEAN;
+  RETURN (b = 91) OR (b = 93) OR (b = 94) OR (b = 124) OR inQuery & ((b = 92) OR (b = 96) OR (b = 123) OR (b = 125)) OR isForeign & ((b = 32) OR (b >= 128))
+  END NeedsEscape;
+
+BEGIN
+  count := 0; fits := TRUE; WHILE (stop < LEN(raw)) & (raw[stop] # 35) DO INC(stop) END;
+  FOR i := 0 TO Server(raw, stop) - 1 DO Put(raw[i]) END;
+  FOR i := count TO stop - 1 DO
+    IF fits THEN
+      b := raw[i]; inQuery := inQuery OR (b = 63);
+      IF NeedsEscape(b) THEN Put(37); Put(Digit(b DIV 16)); Put(Digit(b MOD 16)) ELSE Put(b) END
+    END
+  END
+RETURN fits
+END Tidy;
+
+PROCEDURE Word(data: ARRAY OF BYTE; r: URI.Reference; kind: INTEGER): STRING;
+VAR part: Bytes.Range; text: STRING; at: INTEGER;
+BEGIN IF URI.Part(r, kind, part) THEN ASSERT(Text.DecodeField(data, part, text, at) = 0) END
+RETURN text
+END Word;
+
+(* Any text can come in here: nothing may trap. *)
+PROCEDURE Read(data: ARRAY OF BYTE; count: INTEGER; VAR place: Place): INTEGER;
+VAR r: URI.Reference; at, usual, status: INTEGER; scheme, name, digits: STRING; part: Bytes.Range; fresh: Place;
+BEGIN
+  status := InvalidUrl; part.count := count;
+  IF URI.Parse(data, 0, count, r, at) = URI.Ok THEN
+    scheme := Text.LowerASCII(Word(data, r, URI.Scheme)); name := Word(data, r, URI.Host); digits := Word(data, r, URI.Port);
+    IF (LEN(name) = 0) OR Text.Contains(name, "%") THEN      (* a browser would decode it, and go to another host *)
+    ELSIF (scheme # "http") & (scheme # "https") THEN IF LEN(scheme) > 0 THEN status := Unsupported END
+    ELSIF ~URI.Part(r, URI.UserInfo, part) THEN
+      fresh.isSecure := scheme = "https"; usual := 80; IF fresh.isSecure THEN usual := 443 END;
+      fresh.port := usual; IF (LEN(digits) > 0) & (Text.ParseInt(digits, fresh.port, at) # 0) THEN fresh.port := 0 END;
+      IF (fresh.port >= 1) & (fresh.port <= 65535) THEN   (* LIMITS.md#fixed-by-the-standards *)
+        fresh.host := name; IF fresh.port # usual THEN fresh.host := name + ":" + Text.FromInt(fresh.port) END;
+        IF Text.StartsWith(name, "[") THEN ASSERT(Text.Substr(name, 1, LEN(name) - 2, fresh.name)) ELSE fresh.name := name END;
+        fresh.target := Word(data, r, URI.Path); IF LEN(fresh.target) = 0 THEN fresh.target := "/" END;
+        IF URI.Part(r, URI.Query, part) THEN fresh.target := fresh.target + "?" + Word(data, r, URI.Query) END;
+        part.start := 0; part.count := count; ASSERT(Text.DecodeField(data, part, fresh.url, at) = 0);
+        place := fresh; status := Ok
+      END
+    END
+  END
+RETURN status
+END Read;
+
+(* A URL as people paste it. Not with a user or a password in it: they end up in logs. *)
+PROCEDURE Parse*(url: STRING; VAR place: Place): INTEGER;
+VAR data: ARRAY Room OF BYTE; count, status: INTEGER;
+BEGIN IF Tidy(Flat.Encoded(url), FALSE, data, count) THEN status := Read(data, count, place) ELSE status := TooLarge END
+RETURN status
+END Parse;
+
+(* Where a Location header leads from here. next stays as it was unless this is Ok. *)
+PROCEDURE Follow*(from: Place; location: BYTES; VAR next: Place): INTEGER;
+VAR base, data, whole: ARRAY Room OF BYTE; here, there: Bytes.Range; count, at, status: INTEGER; place: Place;
+BEGIN
+  ASSERT(Tidy(Flat.Encoded(from.url), FALSE, base, here.count));
+  IF ~Tidy(location, TRUE, data, there.count) THEN status := TooLarge
+  ELSE
+    status := URI.Resolve(base, data, here, there, whole, count, at);
+    IF status = URI.NoSpace THEN status := TooLarge
+    ELSIF status # URI.Ok THEN status := Corrupt
+    ELSE
+      status := Read(whole, count, place);
+      IF status = InvalidUrl THEN status := Corrupt
+      ELSIF (status = Ok) & from.isSecure & ~place.isSecure THEN status := NotEncrypted
+      ELSIF status = Ok THEN next := place END
+    END
+  END
+RETURN status
+END Follow;
+
+(* The same scheme, name and port. Only then may it see what is meant for the other. *)
+PROCEDURE SameServer*(a, b: Place): BOOLEAN;
+RETURN (a.isSecure = b.isSecure) & (a.port = b.port) & Text.EqualFoldASCII(a.name, b.name)
+END SameServer;
+END HTTP.Internal.Link.

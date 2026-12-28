@@ -1,0 +1,72 @@
+(* The answers that are on their way, and how far each of them is. *)
+MODULE Answers;
+IMPORT Server := HTTP.Server, Message := HTTP.Message, Text;
+
+CONST Most = 64;       (* as many as the server has connections *)
+      Lines = 100;     (* in one piece. The shorter it is, the sooner it is the turn of the others *)
+
+VAR open: ARRAY Most OF RECORD
+      id: INTEGER;                (* of the request, or 0 if the place is free *)
+      piece: BYTES; at: INTEGER;  (* Write has taken piece up to at *)
+      next, last: INTEGER         (* what comes after it *)
+    END;
+
+PROCEDURE Find(id: INTEGER): INTEGER;
+VAR place: INTEGER;
+BEGIN WHILE (place < Most) & (open[place].id # id) DO INC(place) END
+RETURN place
+END Find;
+
+PROCEDURE Numbers(from, to: INTEGER): BYTES;
+VAR text: STRING; i: INTEGER;
+BEGIN FOR i := from TO to DO text := text + (Text.FromInt(i) + "\n") END
+RETURN Text.Encode(text)
+END Numbers;
+
+(* Go on with one answer until its client has enough for now. *)
+PROCEDURE GoOn(VAR server: Server.Server; request: Server.Request; place: INTEGER);
+VAR status, to: INTEGER; none: BYTES;
+BEGIN
+  status := Server.Write(server, request, open[place].piece, open[place].at);
+  WHILE (status = Server.Ok) & (open[place].at = LEN(open[place].piece)) & (open[place].next <= open[place].last) DO
+    to := open[place].next + Lines - 1; IF to > open[place].last THEN to := open[place].last END;
+    open[place].piece := Numbers(open[place].next, to); open[place].at := 0; open[place].next := to + 1;
+    status := Server.Write(server, request, open[place].piece, open[place].at)
+  END;
+  (* All is sent, or the client is gone: the place is free. *)
+  IF (status # Server.Ok) OR (open[place].at = LEN(open[place].piece)) THEN open[place].id := 0; open[place].piece := none; status := Server.End(server, request) END
+END GoOn;
+
+PROCEDURE Begin(VAR server: Server.Server; request: Server.Request);
+VAR text: STRING; to, at, place: INTEGER; headers: Message.Headers; none: BYTES;
+BEGIN
+  IF ~Message.Query(request, "to", text) OR (Text.ParseInt(text, to, at) # 0) OR (to < 0) THEN at := Server.Reply(server, request, 400, "text/plain", BYTES("to is a number\n"::bytes))
+  ELSE
+    place := Find(0);
+    IF place = Most THEN at := Server.Reply(server, request, 503, "text/plain", BYTES("busy, try again\n"::bytes))
+    ELSIF (Message.Add(headers, "Content-Type", "text/plain") = Message.Ok) & (Server.Start(server, request, 200, Server.Unknown, headers) = Server.Ok) THEN
+      open[place].id := Server.Id(request); open[place].piece := none; open[place].at := 0; open[place].next := 1; open[place].last := to; GoOn(server, request, place)
+    END
+  END
+END Begin;
+
+(* How many answers are on their way. *)
+PROCEDURE Count*(): INTEGER;
+VAR i, count: INTEGER;
+BEGIN FOR i := 0 TO Most - 1 DO IF open[i].id # 0 THEN INC(count) END END
+RETURN count
+END Count;
+
+(* Serve for so many milliseconds at most. Ok, or why the server cannot go on. *)
+PROCEDURE Turn*(VAR server: Server.Server; millis: INTEGER): INTEGER;
+VAR request: Server.Request; status, place: INTEGER;
+BEGIN
+  status := Server.Next(server, millis, request);
+  IF status = Server.HasRoom THEN place := Find(Server.Id(request)); GoOn(server, request, place); status := Server.Ok
+  ELSIF status = Server.TimedOut THEN status := Server.Ok
+  ELSIF status = Server.Ok THEN
+    IF request.path = "/numbers" THEN Begin(server, request) ELSE place := Server.Reply(server, request, 200, "text/plain", BYTES("hello\n"::bytes)) END
+  END
+RETURN status
+END Turn;
+END Answers.

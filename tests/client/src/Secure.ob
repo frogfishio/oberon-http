@@ -1,0 +1,126 @@
+(* https. The server is Line, and its certificates are made for the test. *)
+MODULE Secure;
+IMPORT C := HTTP.Client, M := HTTP.Message, Way := HTTP.Internal.Outgoing, Certificates := TLS.Certificates, Kit, Line, Peer, Text;
+
+VAR answer: C.Answer; options: C.Options; near: STRING;
+
+PROCEDURE At(host: STRING; port: INTEGER): STRING;
+RETURN "https://" + host + ":" + Text.FromInt(port) + "/"
+END At;
+
+(* The next connection comes after a lookup, and shows this certificate. *)
+PROCEDURE Take(kind: INTEGER);
+BEGIN Peer.Name("127.0.0.1"); Peer.Accept; Peer.Protect(kind)
+END Take;
+
+PROCEDURE Go(url: STRING): INTEGER;
+VAR c: C.Client; status: INTEGER;
+BEGIN Peer.Go; Kit.Begin; ASSERT(C.Open(c, options) = C.Ok); status := C.Get(c, url, answer); C.Close(c)
+RETURN status
+END Go;
+
+PROCEDURE Fine;
+VAR c: C.Client; mine: C.Options; long: STRING;
+BEGIN
+  Take(Line.Right); Kit.Answer(Kit.Page("200 OK", "", "safe")); Peer.HearAll; ASSERT(Kit.Gave(Go(near), C.Ok)); ASSERT(Kit.Is(answer, 200, "safe") & (answer.why = "") & (answer.trust = 0));
+  ASSERT(Peer.Heard() = "near.example http/1.1 ok"); ASSERT(Text.StartsWith(Peer.Heard(), "GET / HTTP/1.1\r\nHost: near.example:" + Text.FromInt(Peer.port) + "\r\n"));
+  (* The system's certificates count as well, and do not push out the own one. *)
+  mine := options; mine.trustSystem := TRUE; ASSERT(C.Open(c, mine) = C.Ok); long := Kit.Many("0123456789", 5000);
+  Take(Line.Right); Peer.HearHead; Peer.Hear(50000); Peer.Say(Kit.Page("200 OK", "", long)); Kit.Answer(Kit.Page("200 OK", "", "kept")); Peer.Go; Kit.Begin;
+  ASSERT(Kit.Gave(C.Post(c, near, "a/b", Text.Encode(long), answer), C.Ok)); ASSERT(Kit.Is(answer, 200, long)); ASSERT(Kit.Gave(C.Get(c, near, answer), C.Ok)); ASSERT(Kit.Is(answer, 200, "kept")); C.Close(c)
+END Fine;
+
+(* The certificate is checked against the host of the URL, and not a byte of the request goes out before. *)
+PROCEDURE Wrong;
+VAR local: STRING;
+
+  (* Whether the client refuses, for this reason and with a sentence, and the server gets nothing. *)
+  PROCEDURE Refused(kind: INTEGER; url: STRING; trust: INTEGER): BOOLEAN;
+  VAR heard: STRING; good: BOOLEAN;
+  BEGIN
+    IF kind # Line.Right THEN Peer.Accept; Peer.Protect(kind) ELSE Take(kind) END; Peer.HearAll; good := Kit.Gave(Go(url), C.NotTrusted); heard := Peer.Heard()
+  RETURN good & Kit.Nothing(answer) & (answer.trust = trust) & (answer.why # C.Describe(C.NotTrusted)) & (LEN(answer.why) > 20) & ~Text.Contains(heard, "ok") & (Peer.Heard() = "")
+  END Refused;
+
+BEGIN
+  local := At("127.0.0.1", Peer.port);
+  (* An address has no name to send, and needs a certificate for the address. *)
+  Peer.Accept; Peer.Protect(Line.Right); Kit.Answer(Kit.Page("200 OK", "", "x")); ASSERT(Kit.Gave(Go(local), C.Ok)); ASSERT(Peer.Heard() = " http/1.1 ok");
+  ASSERT(Refused(Line.Others, local, Certificates.WrongHost)); ASSERT(Text.Contains(answer.why, "other.example") & Text.Contains(answer.why, "127.0.0.1"));
+  Peer.Name("127.0.0.1"); ASSERT(Refused(Line.Others, near, Certificates.WrongHost)); ASSERT(Text.Contains(answer.why, "near.example"));
+  ASSERT(Refused(Line.Right, At("shop.example", Peer.port), Certificates.WrongHost));
+  ASSERT(Refused(Line.Expired, local, Certificates.Expired));
+  ASSERT(Refused(Line.Unknown, local, Certificates.UnknownIssuer))
+END Wrong;
+
+(* No TLS, too old, or another one's certificate. *)
+PROCEDURE Failed;
+VAR local: STRING; mine: C.Options; c: C.Client;
+BEGIN
+  local := At("127.0.0.1", Peer.port);
+  Peer.Accept; Peer.Say("HTTP/1.1 400 Speak HTTP here\r\n\r\n"); Peer.HearAll; ASSERT(Kit.Gave(Go(local), C.NotSecure)); ASSERT(Kit.Nothing(answer) & (LEN(answer.why) > 20) & (answer.trust = 0)); Peer.Settle;
+  Peer.Accept; Peer.Protect(Line.Old); Peer.HearAll; ASSERT(Kit.Gave(Go(local), C.OldProtocol));
+  Peer.Accept; Peer.Protect(Line.Stolen); Peer.HearAll; ASSERT(Kit.Gave(Go(local), C.NotSecure)); Peer.Settle;
+  Peer.Accept; Peer.Hang; ASSERT(Kit.Gave(Go(local), C.NotSecure));
+  (* Every failure has its sentence, also one that has nothing to do with TLS. *)
+  ASSERT(Kit.Gave(Go("http://127.0.0.1:1/"), C.NoConnection)); ASSERT(answer.why = C.Describe(C.NoConnection));
+  (* The time for a call counts for this too. *)
+  mine := options; mine.timeoutMillis := 500; ASSERT(C.Open(c, mine) = C.Ok); Peer.Accept; Peer.HearAll; Peer.Go; Kit.Begin; ASSERT(Kit.Gave(C.Get(c, local, answer), C.TimedOut)); ASSERT(Kit.Took(490, 5000)); C.Close(c); Peer.Settle;
+  mine := options; mine.longestMillis := 500; ASSERT(C.Open(c, mine) = C.Ok); Peer.Accept; Peer.HearAll; Peer.Go; Kit.Begin; ASSERT(Kit.Gave(C.Get(c, local, answer), C.TimedOut)); ASSERT(Kit.Took(490, 5000)); C.Close(c); Peer.Settle
+END Failed;
+
+(* An answer without a length is whole if the server says that this was all. A cut could be anybody's. *)
+PROCEDURE Ends;
+VAR local: STRING;
+BEGIN
+  local := At("127.0.0.1", Peer.port);
+  Peer.Accept; Peer.Protect(Line.Right); Kit.Answer(Kit.Fine + "\r\nall of it"); Peer.End; Peer.HearAll; ASSERT(Kit.Gave(Go(local), C.Ok)); ASSERT(Kit.Is(answer, 200, "all of it")); ASSERT(~answer.mayBeCut); Peer.Settle;
+  Peer.Accept; Peer.Protect(Line.Right); Kit.Answer(Kit.Fine + "\r\nhalf of it"); Peer.Hang; ASSERT(Kit.Gave(Go(local), C.Lost)); ASSERT(Kit.Nothing(answer));
+  (* With a length the end does not matter. *)
+  Peer.Accept; Peer.Protect(Line.Right); Kit.Answer(Kit.Page("200 OK", "Connection: close\r\n", "whole")); Peer.Hang; ASSERT(Kit.Gave(Go(local), C.Ok)); ASSERT(Kit.Is(answer, 200, "whole"))
+END Ends;
+
+PROCEDURE To(place: STRING): STRING;
+RETURN Kit.Page("302 Elsewhere", "Location: " + place + "\r\n", "")
+END To;
+
+PROCEDURE Onward;
+VAR c: C.Client; request: C.Request; local, other: STRING;
+BEGIN
+  local := At("127.0.0.1", Peer.port); other := At("127.0.0.1", Peer.portOther);
+  (* Down to http: never, and the answer says where it led. *)
+  Peer.Accept; Peer.Protect(Line.Right); Kit.Answer(To(Kit.other)); Peer.HearAll; ASSERT(Kit.Gave(Go(local), C.NotEncrypted)); ASSERT((answer.code = 302) & (answer.redirects = 0)); ASSERT(Peer.Untouched());
+  (* Up to https, and on to another server, which is checked anew. *)
+  Peer.Accept; Kit.Answer(To(other)); Peer.AcceptOther; Peer.Protect(Line.Right); Kit.Answer(Kit.Page("200 OK", "", "up")); ASSERT(Kit.Gave(Go(Kit.base), C.Ok)); ASSERT(Kit.Is(answer, 200, "up") & (answer.url = other) & (answer.redirects = 1));
+  Peer.Accept; Peer.Protect(Line.Right); Kit.Answer(To(other)); Peer.AcceptOther; Peer.Protect(Line.Others); Peer.HearAll; ASSERT(Kit.Gave(Go(local), C.NotTrusted)); ASSERT(Kit.Nothing(answer) & (answer.trust = Certificates.WrongHost));
+  (* A password may go out here, but not to another server. far.example is not this computer. *)
+  request.method := "GET"; request.url := At("far.example", Peer.port); ASSERT(M.Add(request.headers, "Authorization", "Bearer x") = M.Ok);
+  Peer.Name("0.0.0.0"); Peer.Accept; Peer.Protect(Line.Right); Kit.Answer(To(other)); Peer.AcceptOther; Peer.Protect(Line.Right); Kit.Answer(Kit.Page("200 OK", "", "x")); Peer.Go; Kit.Begin;
+  ASSERT(C.Open(c, options) = C.Ok); ASSERT(Kit.Gave(C.Send(c, request, answer), C.Ok)); C.Close(c);      (* sent on *)
+  ASSERT(Kit.Is(answer, 200, "x")); ASSERT(Peer.Heard() = " http/1.1 ok");
+  ASSERT(~Text.Contains(Peer.Heard(), "Bearer"));
+  Peer.Name("0.0.0.0"); Peer.Accept; Peer.Protect(Line.Right); Kit.Answer(Kit.Page("200 OK", "", "x")); Peer.Go; Kit.Begin;
+  ASSERT(C.Open(c, options) = C.Ok); ASSERT(Kit.Gave(C.Send(c, request, answer), C.Ok)); C.Close(c); ASSERT(Peer.Heard() = "far.example http/1.1 ok"); ASSERT(Text.Contains(Peer.Heard(), "Authorization: Bearer x\r\n"))
+END Onward;
+
+(* Whom the client trusts. No test can take the file of this system away. *)
+PROCEDURE Whom;
+VAR c: C.Client; mine: C.Options; all, none: Certificates.List;
+BEGIN
+  mine := Kit.options; mine.timeoutMillis := options.timeoutMillis; ASSERT(mine.trustSystem & (Certificates.Count(mine.roots) = 0)); Peer.Accept; Peer.Protect(Line.Right); Peer.HearAll; Peer.Go; Kit.Begin;
+  ASSERT(C.Open(c, mine) = C.Ok); ASSERT(Kit.Gave(C.Get(c, At("127.0.0.1", Peer.port), answer), C.NotTrusted));
+  ASSERT(answer.trust = Certificates.UnknownIssuer); C.Close(c); Peer.Settle;
+  mine.trustSystem := FALSE; ASSERT(C.Open(c, mine) = C.InvalidRange);
+  ASSERT(Way.Together(FALSE, none, options.roots, all) = C.NoSystemRoots); ASSERT(Certificates.Count(all) = 0); ASSERT(Text.Contains(C.Describe(C.NoSystemRoots), "trustSystem"));
+  ASSERT(Way.Together(TRUE, options.roots, options.roots, all) = C.Ok); ASSERT(Certificates.Count(all) = 2)
+END Whom;
+
+PROCEDURE Run*;
+VAR errorAt: INTEGER; none: Certificates.List;
+BEGIN
+  (* Both ends compute for a few hundred ms, and on a computer that is busy with other things they were seen to wait 10 s for that. So 5 s
+     say nothing here, see Kit.Gave. *)
+  options := Kit.options; options.timeoutMillis := 30000; options.trustSystem := FALSE; ASSERT(Certificates.Read(Line.Authority(), options.roots, errorAt) = Certificates.Ok); near := At("near.example", Peer.port);
+  Whom; Fine; Wrong; Failed; Ends; Onward; options.roots := none; Line.Forget
+END Run;
+END Secure.

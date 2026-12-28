@@ -1,0 +1,234 @@
+MODULE Forge;
+
+(* From the tests of @oberon/tls. Makes certificates for the tests, right ones and wrong ones, byte by byte and with a DER writer of its own.
+   They are signed with Ed25519. The keys come from small numbers, so they are for tests only. *)
+IMPORT Crypto.Ed25519, Managed := Bytes.Managed, Text, Certificates := TLS.Certificates;
+
+CONST
+  Absent* = -1;                         (* maxPath and usage: leave it out *)
+  Day* = 86400;
+  Start* = 1767225600;                  (* 2026-01-01T00:00:00Z *)
+
+TYPE
+  Spec* = RECORD
+    subject*, issuer*: STRING;          (* common names, or empty *)
+    subjectDER*, issuerDER*: BYTES;     (* whole names in place of them *)
+    serial*: INTEGER;
+    from*, until*: INTEGER;
+    key*, signer*: INTEGER;             (* numbers of keys *)
+    authority*: BOOLEAN; maxPath*: INTEGER;
+    usage*: INTEGER;                    (* the bytes of the bit string without the first, or Absent *)
+    purposes*: STRING;                  (* the last digits: 1 server, 2 client *)
+    names*, constraints*: BYTES;        (* contents of the sequences *)
+    plainConstraints*: BOOLEAN;         (* not critical *)
+    more*: BYTES;                       (* further extensions *)
+    keyDER*: BYTES;                     (* another key *)
+    inner*, outer*: BYTES;              (* other algorithms *)
+    extensions*: BYTES;                 (* all of them, in place of the ones above *)
+    v1*: BOOLEAN                        (* no version and no extensions *)
+  END;
+
+(* Signing is slow without optimization, and most cases share their authorities. So keys and what was signed are kept. *)
+VAR
+  publics: ARRAY 256 OF BYTES;
+  kept: ARRAY 64 OF RECORD signer: INTEGER; body, outer, result: BYTES END;
+  next: INTEGER;
+
+PROCEDURE Byte*(value: INTEGER): BYTES;
+VAR one: ARRAY 1 OF BYTE; data: BYTES;
+BEGIN one[0] := value; ASSERT(Managed.Freeze(one, 1, data) = Managed.Ok); RETURN data END Byte;
+
+PROCEDURE Hex*(digits: STRING): BYTES;
+VAR data: BYTES; i: INTEGER;
+
+  PROCEDURE Digit(ch: CHAR): INTEGER;
+  VAR value: INTEGER;
+  BEGIN
+    IF ch >= "A" THEN value := ORD(ch) - 55 ELSE value := ORD(ch) - 48 END;
+    RETURN value
+  END Digit;
+BEGIN
+  FOR i := 0 TO LEN(digits) DIV 2 - 1 DO data := data + Byte(16*Digit(digits[2*i]) + Digit(digits[2*i + 1])) END;
+  RETURN data
+END Hex;
+
+PROCEDURE Part*(data: BYTES; start, count: INTEGER): BYTES;
+VAR all: BYTES; i: INTEGER;
+BEGIN
+  FOR i := start TO start + count - 1 DO all := all + Byte(data[i]) END;
+  RETURN all
+END Part;
+
+(* A value with its tag and the shortest length. *)
+PROCEDURE T*(tag: INTEGER; content: BYTES): BYTES;
+VAR head: BYTES; count: INTEGER;
+BEGIN
+  count := LEN(content);
+  IF count < 128 THEN head := Byte(count) ELSIF count < 256 THEN head := Byte(129) + Byte(count)
+  ELSIF count < 65536 THEN head := Byte(130) + Byte(count DIV 256) + Byte(count MOD 256)
+  ELSE head := Byte(131) + Byte(count DIV 65536) + Byte(count DIV 256 MOD 256) + Byte(count MOD 256) END;
+  RETURN Byte(tag) + head + content
+END T;
+
+PROCEDURE S*(content: BYTES): BYTES;
+BEGIN RETURN T(30H, content) END S;
+
+PROCEDURE Text8*(tag: INTEGER; text: STRING): BYTES;
+BEGIN RETURN T(tag, Text.Encode(text)) END Text8;
+
+(* One pair of a name in its set. *)
+PROCEDURE Pair*(type: STRING; value: BYTES): BYTES;
+BEGIN RETURN T(31H, S(T(6, Hex(type)) + value)) END Pair;
+
+PROCEDURE Named*(name: STRING): BYTES;
+VAR value: BYTES;
+BEGIN
+  IF name = "" THEN value := S(value) ELSE value := S(Pair("550403", Text8(12, name))) END;
+  RETURN value
+END Named;
+
+(* Alternative names, and the bases of constraints. *)
+PROCEDURE DNS*(name: STRING): BYTES;
+BEGIN RETURN Text8(82H, name) END DNS;
+
+PROCEDURE Mail*(name: STRING): BYTES;
+BEGIN RETURN Text8(81H, name) END Mail;
+
+PROCEDURE URI*(name: STRING): BYTES;
+BEGIN RETURN Text8(86H, name) END URI;
+
+PROCEDURE IP*(digits: STRING): BYTES;
+BEGIN RETURN T(87H, Hex(digits)) END IP;
+
+PROCEDURE Directory*(name: BYTES): BYTES;
+BEGIN RETURN T(0A4H, name) END Directory;
+
+PROCEDURE Permit*(base: BYTES): BYTES;
+BEGIN RETURN T(0A0H, S(base)) END Permit;
+
+PROCEDURE Exclude*(base: BYTES): BYTES;
+BEGIN RETURN T(0A1H, S(base)) END Exclude;
+
+PROCEDURE Extension*(name: STRING; critical: BOOLEAN; value: BYTES): BYTES;
+VAR flag: BYTES;
+BEGIN
+  IF critical THEN flag := Hex("0101FF") END;
+  RETURN S(T(6, Hex(name)) + flag + T(4, value))
+END Extension;
+
+PROCEDURE Natural(value: INTEGER): BYTES;
+VAR data: BYTES;
+BEGIN
+  REPEAT data := Byte(value MOD 256) + data; value := value DIV 256 UNTIL value = 0;
+  IF data[0] >= 128 THEN data := Byte(0) + data END;
+  RETURN T(2, data)
+END Natural;
+
+(* The form that RFC 5280 wants: two digits for the year up to 2049. *)
+PROCEDURE Moment*(seconds: INTEGER): BYTES;
+VAR text, digits: STRING; i, first, tag: INTEGER;
+BEGIN
+  text := Certificates.FormatTime(seconds); first := 0; tag := 24;
+  IF (seconds < 2524608000) & (seconds >= -631152000) THEN first := 2; tag := 23 END;
+  FOR i := first TO LEN(text) - 1 DO
+    IF (text[i] >= "0") & (text[i] <= "9") OR (text[i] = "Z") THEN digits := digits + STR(text[i]) END
+  END;
+  RETURN Text8(tag, digits)
+END Moment;
+
+PROCEDURE KeyOf*(number: INTEGER; VAR key: Ed25519.PrivateKey);
+VAR seed: ARRAY 32 OF BYTE;
+BEGIN
+  seed[0] := number; seed[31] := 7;
+  ASSERT(Ed25519.ImportPrivate(seed, key) = Ed25519.Ok)
+END KeyOf;
+
+PROCEDURE PublicKey*(number: INTEGER): BYTES;
+VAR key: Ed25519.PrivateKey; public: Ed25519.PublicKey; data: BYTES;
+BEGIN
+  IF LEN(publics[number]) = 0 THEN
+    KeyOf(number, key); ASSERT(Ed25519.PublicOf(key, public) = Ed25519.Ok);
+    ASSERT(Ed25519.ExportPublic(public, data) = Ed25519.Ok);
+    publics[number] := S(S(Hex("06032B6570")) + T(3, Byte(0) + data))
+  END;
+  RETURN publics[number]
+END PublicKey;
+
+(* A server's certificate for www.example.org by "Root", valid for 2026. *)
+PROCEDURE Leaf*(VAR s: Spec);
+VAR new: Spec;
+BEGIN
+  s := new; s.subject := "Leaf"; s.issuer := "Root"; s.serial := 1; s.from := Start; s.until := Start + 365*Day; s.key := 1; s.signer := 100;
+  s.maxPath := Absent; s.usage := 80H; s.purposes := "1"; s.names := DNS("www.example.org")
+END Leaf;
+
+(* An authority: name, its key, and who signs it. *)
+PROCEDURE Authority*(VAR s: Spec; name: STRING; key: INTEGER; issuer: STRING; signer: INTEGER);
+VAR new: Spec;
+BEGIN
+  s := new; s.subject := name; s.issuer := issuer; s.serial := key; s.from := Start; s.until := Start + 3650*Day; s.key := key; s.signer := signer;
+  s.authority := TRUE; s.maxPath := Absent; s.usage := 06H
+END Authority;
+
+PROCEDURE Extensions*(s: Spec): BYTES;
+VAR all, value: BYTES; i, unused: INTEGER;
+BEGIN
+  IF s.authority THEN
+    value := Hex("0101FF"); IF s.maxPath # Absent THEN value := value + Natural(s.maxPath) END;
+    all := Extension("551D13", TRUE, S(value))
+  END;
+  IF s.usage # Absent THEN
+    unused := 0; WHILE ~ODD(ASR(s.usage, unused)) DO INC(unused) END;
+    all := all + Extension("551D0F", TRUE, T(3, Byte(unused) + Byte(s.usage)))
+  END;
+  IF s.purposes # "" THEN
+    value := Hex("");
+    FOR i := 0 TO LEN(s.purposes) - 1 DO
+      IF s.purposes[i] = "0" THEN value := value + Hex("0604551D2500")
+      ELSE value := value + Hex("06082B0601050507030" + STR(s.purposes[i])) END
+    END;
+    all := all + Extension("551D25", FALSE, S(value))
+  END;
+  IF LEN(s.names) > 0 THEN all := all + Extension("551D11", FALSE, S(s.names)) END;
+  IF LEN(s.constraints) > 0 THEN all := all + Extension("551D1E", ~s.plainConstraints, S(s.constraints)) END;
+  RETURN all + s.more
+END Extensions;
+
+PROCEDURE Sign*(body: BYTES; signer: INTEGER; outer: BYTES): BYTES;
+VAR key: Ed25519.PrivateKey; signature: BYTES; i: INTEGER;
+BEGIN
+  i := 0;
+  WHILE (i < LEN(kept)) & ((kept[i].signer # signer) OR (kept[i].body # body) OR (kept[i].outer # outer)) DO INC(i) END;
+  IF i = LEN(kept) THEN
+    KeyOf(signer, key); ASSERT(Ed25519.SignBytes(key, body, signature) = Ed25519.Ok);
+    i := next; next := (next + 1) MOD LEN(kept);
+    kept[i].signer := signer; kept[i].body := body; kept[i].outer := outer;
+    kept[i].result := S(body + outer + T(3, Byte(0) + signature))
+  END;
+  RETURN kept[i].result
+END Sign;
+
+PROCEDURE Issue*(s: Spec): BYTES;
+VAR body, algorithm, inner, outer, subject, issuer, key, extensions: BYTES;
+BEGIN
+  algorithm := S(Hex("06032B6570")); inner := s.inner; outer := s.outer;
+  IF LEN(inner) = 0 THEN inner := algorithm END;
+  IF LEN(outer) = 0 THEN outer := algorithm END;
+  subject := s.subjectDER; IF LEN(subject) = 0 THEN subject := Named(s.subject) END;
+  issuer := s.issuerDER; IF LEN(issuer) = 0 THEN issuer := Named(s.issuer) END;
+  key := s.keyDER; IF LEN(key) = 0 THEN key := PublicKey(s.key) END;
+  IF ~s.v1 THEN body := Hex("A003020102") END;
+  body := body + Natural(s.serial) + inner + issuer + S(Moment(s.from) + Moment(s.until)) + subject + key;
+  extensions := s.extensions; IF LEN(extensions) = 0 THEN extensions := Extensions(s) END;
+  IF ~s.v1 & (LEN(extensions) > 0) THEN body := body + T(0A3H, S(extensions)) END;
+  RETURN Sign(S(body), s.signer, outer)
+END Issue;
+
+(* Let go of what was kept, so that a program can end with nothing in memory. *)
+PROCEDURE Forget*;
+VAR i: INTEGER; none: BYTES;
+BEGIN
+  FOR i := 0 TO LEN(publics) - 1 DO publics[i] := none END;
+  FOR i := 0 TO LEN(kept) - 1 DO kept[i].body := none; kept[i].outer := none; kept[i].result := none END
+END Forget;
+END Forge.

@@ -1,0 +1,28 @@
+MODULE Main;
+(* Reads one request and writes one answer, both in memory, without a heap. *)
+IMPORT HTTP, Bytes, IO;
+
+PROCEDURE Parse(request: ARRAY OF BYTE; VAR p: HTTP.Parser): BOOLEAN;
+VAR at, used, event: INTEGER; body: Bytes.Range;
+BEGIN
+  ASSERT(HTTP.Reset(p, 1000)); event := HTTP.NeedMore;   (* at most 1000 bytes of body *)
+  WHILE (at < LEN(request)) & ((event = HTTP.NeedMore) OR (event = HTTP.Headers) OR (event = HTTP.Body)) DO
+    event := HTTP.Feed(p, request, at, LEN(request) - at, used, body); INC(at, used)
+  END
+RETURN HTTP.Complete(p)
+END Parse;
+
+PROCEDURE main(): INTEGER;
+VAR p: HTTP.Parser; w: HTTP.Writer; target: Bytes.Range; path: ARRAY 100 OF BYTE; answer: ARRAY 200 OF BYTE; n: INTEGER;
+BEGIN
+  ASSERT(Parse("GET /health HTTP/1.1\r\nHost: a\r\n\r\n"::bytes, p));
+  ASSERT(HTTP.Target(p, target) & HTTP.Copy(p, target, path, 0) & (target.count = 7) & (path[1] = ORD("h")));
+
+  ASSERT(HTTP.StartFixed(w, 200, 3, FALSE) = IO.Ok); ASSERT(HTTP.EndHeaders(w) = IO.Ok);
+  ASSERT(HTTP.Pull(w, answer, 0, LEN(answer), n) = IO.Ok);     (* the head: send answer[0 .. n - 1] *)
+  ASSERT(HTTP.Write(w, "ok\n"::bytes, 0, 3, n) = IO.Ok);
+  ASSERT(HTTP.Pull(w, answer, 0, LEN(answer), n) = IO.Ok);     (* the body *)
+  ASSERT((n = 3) & (HTTP.EndResponse(w) = IO.Ok) & HTTP.Sent(w))
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,69 @@
+schema = 2
+
+[resolution]
+workspace = "prefer-compatible"
+
+[[members]]
+path = "."
+adapter = "native"
+role = "publishable"
+
+[[members]]
+path = "examples"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/pieces"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/workers"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/apache"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/client"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/curl"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/growth"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/http"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/openssl"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/protocol"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/reader"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/server"
+adapter = "native"
+role = "tooling"

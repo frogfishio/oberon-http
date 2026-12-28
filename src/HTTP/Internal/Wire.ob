@@ -1,0 +1,179 @@
+(** Internal, and may change in any version: where a server meets the sockets. A Gate is where it listens, and its Lines are
+   the connections that came in: many, with one place to wait for all of them. *)
+MODULE HTTP.Internal.Wire;
+IMPORT M := HTTP.Message, TCP := Net.TCP, IP := Net.IP, E := Host.Events, S := Net.Status, Dial := DNS.Dial, IO, Time, Bytes, Managed := Bytes.Managed;
+
+CONST
+  Ok* = M.Ok; Lost* = M.Lost;
+  Later* = 1;                     (* nothing has arrived, or there is no room to send. Then wait *)
+  Ended* = 2;                     (* the other side will send nothing more *)
+  Left* = 3;                      (* from Accept: who stood at the door hung up before he was let in *)
+  Nothing* = 0; Readable* = TCP.Readable; Writable* = TCP.Writable; Both* = TCP.Both;
+  MaxMillis* = Time.MaxWaitMillis;
+  Doors* = 2;                     (* the tokens 1 and 2 are for those who come in, higher ones for the lines *)   (* LIMITS.md#layout-in-memory *)
+  Backlog = 4096;                 (* as many as the system allows: it lowers this to its own number *)
+
+TYPE
+  Line* = RECORD
+    isOpen*: BOOLEAN;             (* to read *)
+    stream: TCP.Stream; interest: INTEGER
+  END;
+
+  Gate* = RECORD
+    port*: INTEGER;               (* to read *)
+    six: BOOLEAN; events: E.Handle; listeners: ARRAY 2 OF TCP.Listener; isUp, isWatched: BOOLEAN   (* LIMITS.md#layout-in-memory *)
+  END;
+
+(* Ok with count bytes, Later, Ended or Lost. *)
+PROCEDURE Read*(VAR c: Line; VAR data: ARRAY OF BYTE; VAR count: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := TCP.ReadSome(c.stream, data, 0, LEN(data), count);
+  IF code = IO.WouldBlock THEN code := Later ELSIF code = IO.End THEN code := Ended ELSIF code # IO.Ok THEN code := Lost ELSE code := Ok END
+RETURN code
+END Read;
+
+(* sent of the count bytes from data[start] on are on their way, also if this is Later or Lost. *)
+PROCEDURE Write*(VAR c: Line; data: ARRAY OF BYTE; start, count: INTEGER; VAR sent: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := TCP.WriteSome(c.stream, data, start, count, sent);
+  IF code = IO.WouldBlock THEN code := Later ELSIF code # IO.Ok THEN code := Lost ELSE code := Ok END
+RETURN code
+END Write;
+
+(* Append without a copy of what is there: data := data + piece extends data in its place, and only in this form. With the old value in a second
+   variable each piece copied all before it, and a body of 32 MiB took 12 s. *)
+PROCEDURE Append*(VAR data: BYTES; block: ARRAY OF BYTE; part: Bytes.Range);
+VAR piece: BYTES;
+BEGIN ASSERT(Managed.FreezeRange(block, part.start + part.count, part, piece) = Managed.Ok); data := data + piece
+END Append;
+
+(* ---- Where a server listens ---- *)
+
+PROCEDURE Listen(VAR listener: TCP.Listener; address: STRING; port: INTEGER): BOOLEAN;
+VAR a: IP.Address; place: IP.Endpoint;
+BEGIN ASSERT(IP.Parse(address, a) & IP.MakeEndpoint(a, port, place))
+RETURN TCP.Listen(listener, place, Backlog) = IO.Ok
+END Listen;
+
+PROCEDURE Answers(address: STRING; port: INTEGER): BOOLEAN;
+VAR stream: TCP.Stream; options: Dial.Options; report: Dial.Report; does: BOOLEAN; ignored: INTEGER;
+BEGIN
+  Dial.Defaults(options); options.millis := 1000; options.loopbackOnly := TRUE;
+  does := Dial.Connect(stream, address, port, options, report) = Dial.Ok; IF does THEN ignored := TCP.Close(stream) END
+RETURN does
+END Answers;
+
+(* Someone else has the port at this address. The system says only that it cannot be had, and it keeps the ones below 1024
+   for itself. Those are in use if somebody answers. *)
+PROCEDURE IsTaken(address: STRING; port: INTEGER): BOOLEAN;
+VAR probe: TCP.Listener; free: BOOLEAN; ignored: INTEGER;
+BEGIN free := Listen(probe, address, port); IF free THEN ignored := TCP.CloseListener(probe) END
+RETURN ~free & ((port >= 1024) OR (port = 0) OR Answers(address, port))   (* LIMITS.md#fixed-by-the-standards *)
+END IsTaken;
+
+PROCEDURE Unlisten(VAR g: Gate);
+VAR ignored: INTEGER;
+BEGIN
+  IF g.isUp THEN g.isUp := FALSE; ignored := TCP.CloseListener(g.listeners[0]); IF g.six THEN ignored := TCP.CloseListener(g.listeners[1]) END END
+END Unlisten;
+
+(* Listen at both kinds of addresses, at the same port, or at IPv4 alone if this computer has no IPv6. With port 0 the system
+   chooses. If the port is in use at one address, somebody who asks for "localhost" may reach the other program there, so
+   this is no success.
+
+   From Oberon 1.3.0 on "::" takes IPv6 only on every system. Before that 0.0.0.0 could not stand beside it on Linux. *)
+PROCEDURE OpenGate*(VAR g: Gate; port: INTEGER; network: BOOLEAN): INTEGER;
+VAR four, six: STRING; status, tries: INTEGER; fresh: Gate; done: BOOLEAN;
+BEGIN
+  g := fresh; four := "127.0.0.1"; six := "::1"; IF network THEN four := "0.0.0.0"; six := "::" END;
+  g.six := ~IsTaken(six, 0);
+  REPEAT
+    INC(tries); status := M.PortTaken;
+    (* Another program at a loopback address goes before one that listens at all addresses. *)
+    IF ~network OR (port = 0) OR ~IsTaken("127.0.0.1", port) & ~(g.six & IsTaken("::1", port)) THEN
+      IF Listen(g.listeners[0], four, port) THEN
+        g.isUp := TRUE; ASSERT(TCP.Port(g.listeners[0], g.port) = IO.Ok); done := ~g.six;
+        IF g.six THEN done := Listen(g.listeners[1], six, g.port); IF ~done THEN g.six := FALSE; Unlisten(g); g.six := TRUE END END
+      END
+    END
+  UNTIL done OR (port # 0) OR (tries = 20);
+  IF ~done THEN IF (port > 0) & (port < 1024) & ~Answers("127.0.0.1", port) & ~Answers("::1", port) THEN status := M.NotAllowed END   (* LIMITS.md#fixed-by-the-standards *)
+  ELSIF S.FromHost(E.Create(g.events)) # IO.Ok THEN Unlisten(g); status := M.NoMemory
+  ELSE status := Ok END
+RETURN status
+END OpenGate;
+
+(* Whether Wait tells of those who want to come in. *)
+PROCEDURE Watch*(VAR g: Gate; on: BOOLEAN);
+VAR ignored: INTEGER;
+BEGIN
+  IF g.isUp & (on # g.isWatched) THEN
+    g.isWatched := on;
+    IF on THEN ignored := TCP.WatchListener(g.events, g.listeners[0], 1); IF g.six THEN ignored := TCP.WatchListener(g.events, g.listeners[1], 2) END
+    ELSE ignored := TCP.UnwatchListener(g.events, g.listeners[0]); IF g.six THEN ignored := TCP.UnwatchListener(g.events, g.listeners[1]) END END
+  END
+END Watch;
+
+(* Whether the system gives a file handle. It goes back at once. *)
+PROCEDURE HasHandles(): BOOLEAN;
+VAR probe: E.Handle; has: BOOLEAN; ignored: INTEGER;
+BEGIN has := S.FromHost(E.Create(probe)) = IO.Ok; IF has THEN ignored := E.Close(probe) END
+RETURN has
+END HasHandles;
+
+(* The next one at the door that Wait gave. Ok, Later if there is none, Lost if the system has no file handle for one more, else Left.
+   Net.TCP gives the same status for the last two, so only a failure asks for a handle. After Left it is worth asking for the next one at
+   once. But a system without memory looks the same and stays so: the caller has to count. *)
+PROCEDURE Accept*(VAR g: Gate; door: INTEGER; VAR l: Line): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := TCP.Accept(g.listeners[door - 1], l.stream);
+  IF code = IO.Ok THEN l.isOpen := TRUE; l.interest := Nothing; code := TCP.SetNoDelay(l.stream, TRUE); code := Ok ELSIF code = IO.WouldBlock THEN code := Later ELSIF HasHandles() THEN code := Left ELSE code := Lost END
+RETURN code
+END Accept;
+
+(* What Wait shall wait for on this line. Its token is above Doors. *)
+PROCEDURE Want*(VAR g: Gate; VAR l: Line; interest, token: INTEGER): BOOLEAN;
+VAR code: INTEGER;
+BEGIN
+  IF interest = l.interest THEN code := IO.Ok
+  ELSIF interest = Nothing THEN code := TCP.Unwatch(g.events, l.stream)
+  ELSIF l.interest = Nothing THEN code := TCP.Watch(g.events, l.stream, interest, token)
+  ELSE code := TCP.Modify(g.events, l.stream, interest, token) END;
+  l.interest := interest
+RETURN code = IO.Ok
+END Want;
+
+(* Ok with the token of a door or a line, Later if nothing happened, Lost if the system cannot wait. *)
+PROCEDURE Wait*(VAR g: Gate; millis: INTEGER; VAR token: INTEGER): INTEGER;
+VAR code, flags: INTEGER;
+BEGIN
+  code := S.FromHost(E.Wait(g.events, millis, token, flags));
+  IF code = IO.WouldBlock THEN code := Later ELSIF code # IO.Ok THEN code := Lost ELSE code := Ok END
+RETURN code
+END Wait;
+
+(* Send nothing more. The other side can still read what is on its way. *)
+PROCEDURE Finish*(VAR l: Line);
+VAR ignored: INTEGER;
+BEGIN ignored := TCP.ShutdownWrite(l.stream)
+END Finish;
+
+PROCEDURE Drop*(VAR g: Gate; VAR l: Line);
+VAR ignored: INTEGER;
+BEGIN IF l.isOpen THEN l.isOpen := FALSE; IF l.interest # Nothing THEN ignored := TCP.Unwatch(g.events, l.stream) END; ignored := TCP.Close(l.stream) END
+END Drop;
+
+(* Nobody comes in any more. The lines stay. *)
+PROCEDURE ShutGate*(VAR g: Gate);
+BEGIN Watch(g, FALSE); Unlisten(g)
+END ShutGate;
+
+(* After the last line is gone. *)
+PROCEDURE CloseGate*(VAR g: Gate);
+VAR ignored: INTEGER;
+BEGIN ShutGate(g); ignored := E.Close(g.events)
+END CloseGate;
+END HTTP.Internal.Wire.

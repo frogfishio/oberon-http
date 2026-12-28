@@ -1,0 +1,80 @@
+(* What the tests share. *)
+MODULE Kit;
+IMPORT C := HTTP.Client, M := HTTP.Message, Peer, Console := IO.Console, Text, Time;
+
+CONST Fine* = "HTTP/1.1 200 OK\r\n";
+
+VAR options*: C.Options; base*, other*, hostLine*: STRING; start: Time.Instant; clock: Time.Clock;
+
+(* A whole answer. more has header lines. *)
+PROCEDURE Page*(first, more, body: STRING): STRING;
+RETURN "HTTP/1.1 " + first + "\r\n" + more + "Content-Length: " + Text.FromInt(LEN(body)) + "\r\n\r\n" + body
+END Page;
+
+(* Hear a request without a body, and answer. *)
+PROCEDURE Answer*(reply: STRING);
+BEGIN Peer.HearHead; Peer.Say(reply)
+END Answer;
+
+(* The next request that the server heard has this first line, to the server at base. *)
+PROCEDURE Heard*(line: STRING): BOOLEAN;
+RETURN Peer.Heard() = line + " HTTP/1.1\r\n" + hostLine + "\r\n"
+END Heard;
+
+PROCEDURE Many*(text: STRING; count: INTEGER): STRING;
+VAR many: STRING;
+BEGIN ASSERT(Text.Repeat(text, count, many))
+RETURN many
+END Many;
+
+(* A byte that is no UTF-8 here. *)
+PROCEDURE Latin*(): BYTES;
+VAR b: ARRAY 1 OF BYTE;
+BEGIN b[0] := 0E9H
+RETURN BYTES(b)
+END Latin;
+
+PROCEDURE Is*(answer: C.Answer; code: INTEGER; body: STRING): BOOLEAN;
+VAR text: STRING; at: INTEGER;
+BEGIN ASSERT(Text.Decode(answer.body, text, at) = 0)
+RETURN (answer.code = code) & (text = body)
+END Is;
+
+(* No answer at all. *)
+PROCEDURE Nothing*(answer: C.Answer): BOOLEAN;
+RETURN (answer.code = 0) & (LEN(answer.body) = 0) & (M.Count(answer.headers) = 0) & (answer.saved = -1)
+END Nothing;
+
+PROCEDURE Open*(VAR c: C.Client);
+BEGIN ASSERT(C.Open(c, options) = C.Ok)
+END Open;
+
+PROCEDURE Begin*;
+BEGIN Time.Now(clock, start)
+END Begin;
+
+PROCEDURE Took*(least, most: INTEGER): BOOLEAN;
+VAR took: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, start, took))
+RETURN (Time.InMilliseconds(took) >= least) & (Time.InMilliseconds(took) < most)
+END Took;
+
+(* Whether a call that has just come back gave this. If not, print why, how long after Begin it was, and what the server did meanwhile. *)
+PROCEDURE Gave*(status, wanted: INTEGER): BOOLEAN;
+VAR took: Time.Duration;
+BEGIN
+  IF status # wanted THEN
+    ASSERT(Time.Since(clock, start, took));
+    ASSERT(Console.PrintLine("status " + Text.FromInt(status) + ", " + C.Describe(status) + ", and not " + Text.FromInt(wanted) + ", " + Text.FromInt(Time.InMilliseconds(took)) + " ms after the beginning") = 0);
+    ASSERT(Console.PrintLine("steps of the server, in ms: " + Peer.Steps()) = 0)
+  END
+RETURN status = wanted
+END Gave;
+
+PROCEDURE Settings*;
+BEGIN
+  C.Defaults(options); ASSERT((options.timeoutMillis = 30000) & (options.leastRate = 1024) & (options.longestMillis = C.Unlimited) & (options.maxBody = 8 * 1024 * 1024) & (options.maxSave = 4 * 1024 * 1024 * 1024) & (options.maxRedirects = 5) & ~options.allowUnencryptedPassword & ~options.allowUnknownLength);
+  options.timeoutMillis := 5000; options.nameServers := Peer.NameServer();
+  base := "http://127.0.0.1:" + Text.FromInt(Peer.port); other := "http://127.0.0.1:" + Text.FromInt(Peer.portOther); hostLine := "Host: 127.0.0.1:" + Text.FromInt(Peer.port) + "\r\n"
+END Settings;
+END Kit.

@@ -1,0 +1,20 @@
+(* A server that sends answers of any length to many at once, piece by piece, and never holds one whole.
+
+     curl 'http://localhost:8080/numbers?to=100000000'    goes on for a while
+     curl http://localhost:8080/                          answers at once, also meanwhile
+
+   Write takes what fits, and Next says when to go on. So somebody who reads slowly, or not at all, holds up nobody. *)
+MODULE Main;
+IMPORT Answers, Server := HTTP.Server, Text, Console := IO.Console;
+
+VAR server: Server.Server; options: Server.Options; status: INTEGER;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  Server.Defaults(options); status := Server.Open(server, 8080, options);
+  IF status = Server.Ok THEN ASSERT(Console.PrintLine("http://localhost:8080/numbers?to=1000") = 0) END;
+  WHILE status = Server.Ok DO status := Answers.Turn(server, 1000) END;
+  ASSERT(Console.PrintLine(Server.Describe(status)) = 0)
+RETURN status
+END main;
+END Main.

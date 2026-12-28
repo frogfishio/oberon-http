@@ -1,0 +1,38 @@
+(** Header names and values as STRING, for programs that use module HTTP and have a heap. *)
+MODULE HTTP.Text;
+IMPORT HTTP, Bytes, IO;
+
+(** The range of the value of a field with this name, in capitals or not, as HTTP.Header gives it. occurrence 0 is the first
+    field of that name. FALSE if there is none. HTTP.Copy gets the bytes. *)
+PROCEDURE Header*(p: HTTP.Parser; name: STRING; occurrence: INTEGER; VAR value: Bytes.Range): BOOLEAN;
+VAR bytes: ARRAY HTTP.MaxLine OF BYTE; i: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := (LEN(name) > 0) & (LEN(name) < HTTP.MaxLine);
+  i := 0;
+  WHILE ok & (i < LEN(name)) DO
+    ok := ORD(name[i]) < 128;
+    IF ok THEN bytes[i] := ORD(name[i]) END;
+    INC(i)
+  END;
+  RETURN ok & HTTP.Header(p, bytes, i, occurrence, value)
+END Header;
+
+(** Add a field whose name and value are ASCII. The results are those of HTTP.AddHeader, and Malformed also means a character
+    that is not ASCII. *)
+PROCEDURE AddHeader*(VAR w: HTTP.Writer; name, value: STRING): INTEGER;
+VAR line: ARRAY HTTP.MaxOut OF BYTE; i, ch, code: INTEGER;
+BEGIN
+  IF (LEN(name) > HTTP.MaxOut) OR (LEN(value) > HTTP.MaxOut - LEN(name)) THEN
+    code := HTTP.TooLarge
+  ELSE
+    i := 0; code := IO.Ok;
+    WHILE (i < LEN(name) + LEN(value)) & (code = IO.Ok) DO
+      IF i < LEN(name) THEN ch := ORD(name[i]) ELSE ch := ORD(value[i - LEN(name)]) END;
+      IF ch > 127 THEN code := HTTP.Malformed ELSE line[i] := ch END;
+      INC(i)
+    END;
+    IF code = IO.Ok THEN code := HTTP.AddHeader(w, line, LEN(name), line, LEN(name), LEN(value)) END
+  END;
+  RETURN code
+END AddHeader;
+END HTTP.Text.

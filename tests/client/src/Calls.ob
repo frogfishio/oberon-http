@@ -1,0 +1,65 @@
+(* Single calls. *)
+MODULE Calls;
+IMPORT C := HTTP.Client, M := HTTP.Message, Kit, Peer, Text, DNS, Way := HTTP.Internal.Outgoing;
+
+VAR answer: C.Answer;
+
+PROCEDURE Simple;
+VAR c: C.Client; value: STRING; request: C.Request; big: STRING; none: M.Headers;
+BEGIN
+  Peer.Accept; Kit.Answer(Kit.Page("200 Fine", "X-Tide: high\r\n", "whole")); Peer.HearAll; Peer.Go;
+  ASSERT(C.Fetch(Kit.base + "/a?b=1", answer) = C.Ok); ASSERT(Kit.Is(answer, 200, "whole")); ASSERT((answer.reason = "Fine") & (answer.url = Kit.base + "/a?b=1") & (answer.redirects = 0) & ~answer.sentTwice & ~answer.mayBeCut & (answer.saved = -1)); ASSERT(M.Find(answer.headers, "x-tide", value)); ASSERT(value = "high"); ASSERT(Kit.Heard("GET /a?b=1"));
+  Kit.Open(c); Peer.Accept; Kit.Answer(Kit.Page("404 Not Found", "", "gone")); Peer.Go; ASSERT(C.Get(c, Kit.base + "/?filter[name]=x", answer) = C.Ok); ASSERT(Kit.Is(answer, 404, "gone")); ASSERT(Kit.Heard("GET /?filter%5Bname%5D=x"));
+  Peer.HearHead; Peer.Hear(9); Peer.Say(Kit.Page("201 Created", "", "")); Peer.Go; ASSERT(C.Post(c, Kit.base + "/tide", "application/json", BYTES("{\"high\":1}"::bytes), answer) = C.Ok);
+  ASSERT(Peer.Heard() = "POST /tide HTTP/1.1\r\n" + Kit.hostLine + "Content-Type: application/json\r\nContent-Length: 10\r\n\r\n"); ASSERT(Kit.Is(answer, 201, "")); Peer.Settle;
+  ASSERT(C.Post(c, Kit.base, "a\r\nX: 1", BYTES(""::bytes), answer) = C.InvalidHeader); ASSERT(Kit.Nothing(answer)); C.Close(c);
+  (* Every method and header. *)
+  Kit.Open(c); request.method := "DELETE"; request.url := Kit.base + "/7"; ASSERT(M.Add(request.headers, "Accept", "text/plain") = M.Ok); ASSERT(M.AddSecret(request.headers, "X-Key", "k") = M.Ok);
+  Peer.Accept; Kit.Answer("HTTP/1.1 204 No Content\r\n\r\n"); Kit.Answer(Kit.Fine + "Content-Length: 5000\r\n\r\n"); Kit.Answer(Kit.Page("200 OK", "", "x")); Peer.Go;
+  ASSERT(C.Send(c, request, answer) = C.Ok); ASSERT(Kit.Is(answer, 204, "")); request.method := "HEAD"; request.headers := none; ASSERT(C.Send(c, request, answer) = C.Ok); ASSERT(Kit.Is(answer, 200, "")); ASSERT(C.Get(c, Kit.base, answer) = C.Ok); C.Close(c);
+  ASSERT(Peer.Heard() = "DELETE /7 HTTP/1.1\r\n" + Kit.hostLine + "Accept: text/plain\r\nX-Key: k\r\n\r\n"); ASSERT(Kit.Heard("HEAD /7")); ASSERT(Kit.Heard("GET /"));
+  (* The other half of this library, with pieces of any size. *)
+  Kit.Open(c); big := Kit.Many("0123456789", 60000); Peer.Accept; Peer.Serve; Peer.Go; ASSERT(C.Get(c, Kit.base + "/a%20b?c=1", answer) = C.Ok); ASSERT(Kit.Is(answer, 200, "GET /a%20b?c=1 /a b \n")); ASSERT(C.Post(c, Kit.base + "/up", "text/plain", Text.Encode(big), answer) = C.Ok); ASSERT(Kit.Is(answer, 200, "POST /up /up text/plain\n" + big)); C.Close(c);
+  (* IPv6 as a URL has it. *)
+  Peer.AcceptSix; Kit.Answer(Kit.Page("200 OK", "", "six")); Peer.HearAll; Peer.Go; ASSERT(C.Fetch("http://[::1]:" + Text.FromInt(Peer.portSix) + "/", answer) = C.Ok); ASSERT(Kit.Is(answer, 200, "six")); ASSERT(Peer.Heard() = "GET / HTTP/1.1\r\nHost: [::1]:" + Text.FromInt(Peer.portSix) + "\r\n\r\n")
+END Simple;
+
+
+(* Nothing is looked up or sent for these. *)
+PROCEDURE Refused;
+VAR c, copy: C.Client; blank, options: C.Options; request: C.Request;
+BEGIN
+  blank.trustSystem := TRUE; ASSERT(C.Open(c, blank) = C.InvalidRange); options := Kit.options; options.timeoutMillis := 0; ASSERT(C.Open(c, options) = C.InvalidRange); options := Kit.options; options.leastRate := 0; ASSERT(C.Open(c, options) = C.InvalidRange); options.leastRate := 1000000001; ASSERT(C.Open(c, options) = C.InvalidRange); options := Kit.options; options.longestMillis := 0; ASSERT(C.Open(c, options) = C.InvalidRange); options.longestMillis := -1; ASSERT(C.Open(c, options) = C.InvalidRange); options := Kit.options; options.maxBody := 0; ASSERT(C.Open(c, options) = C.InvalidRange); options := Kit.options; options.maxSave := -1; ASSERT(C.Open(c, options) = C.InvalidRange); options := Kit.options; options.maxRedirects := -1; ASSERT(C.Open(c, options) = C.InvalidRange); options := Kit.options; options.timeoutMillis := 9223372036854775807; ASSERT(C.Open(c, options) = C.InvalidRange);
+  ASSERT(C.Get(c, Kit.base, answer) = C.Closed); ASSERT(C.Save(c, Kit.base, "none.tmp", answer) = C.Closed); ASSERT(Kit.Nothing(answer)); C.Close(c);
+  Kit.Open(c); copy := c; ASSERT(C.Open(c, Kit.options) = C.InvalidState);
+  ASSERT(C.Get(c, "ftp://near.example/", answer) = C.Unsupported); ASSERT(C.Get(c, "near.example", answer) = C.InvalidUrl); ASSERT(C.Get(c, "http://u:p@near.example/", answer) = C.InvalidUrl); ASSERT(LEN(answer.url) = 0);
+  ASSERT(C.Get(c, "http://2130706433/", answer) = C.InvalidUrl); ASSERT(C.Get(c, "http://127.1/", answer) = C.InvalidUrl);      (* this computer, for a browser *)
+  request.url := "http://near.example/"; ASSERT(C.Send(c, request, answer) = C.InvalidRange); request.method := "GET / HTTP/1.1\r\nX:"; ASSERT(C.Send(c, request, answer) = C.InvalidRange); request.method := "CONNECT"; ASSERT(C.Send(c, request, answer) = C.Unsupported); ASSERT(Peer.Untouched());
+  C.Close(copy); ASSERT(C.Get(c, Kit.base, answer) = C.Closed); C.Close(c); C.Close(c);
+  Kit.Open(c); Peer.Name("!"); Peer.Go; ASSERT(C.Get(c, "http://no.example/", answer) = C.NoHost); ASSERT(Kit.Nothing(answer)); ASSERT(C.Get(c, "http://127.0.0.1:1/", answer) = C.NoConnection); C.Close(c);
+  (* There is no way to make the hosts file of this system unreadable for a test. *)
+  ASSERT(Way.Unknown(DNS.HostsUnreadable) = C.HostsUnreadable); ASSERT(Text.Contains(C.Describe(C.HostsUnreadable), "/etc/hosts")); ASSERT(Way.Unknown(DNS.TimedOut) = C.NoHost)
+END Refused;
+
+(* This computer is judged by the address. 0.0.0.0 leads here, but is not one that only this computer has. *)
+PROCEDURE Credentials;
+VAR c: C.Client; request: C.Request; options: C.Options; far, near: STRING; plain: M.Headers;
+BEGIN
+  far := "http://far.example:" + Text.FromInt(Peer.port) + "/"; near := "http://near.example:" + Text.FromInt(Peer.port) + "/"; plain := request.headers; request.method := "GET"; ASSERT(M.Add(request.headers, "Authorization", "Bearer x") = M.Ok); Kit.Open(c);
+  request.url := near; Peer.Name("127.0.0.1"); Peer.Accept; Kit.Answer(Kit.Page("200 OK", "", "near")); Peer.HearAll; Peer.Go; ASSERT(C.Send(c, request, answer) = C.Ok); ASSERT(Kit.Is(answer, 200, "near")); C.Close(c); ASSERT(Text.Contains(Peer.Heard(), "Authorization: Bearer x\r\n")); Kit.Open(c);
+  request.url := far; Peer.Name("0.0.0.0"); Peer.Go; ASSERT(C.Send(c, request, answer) = C.NotEncrypted); ASSERT(Kit.Nothing(answer)); ASSERT(Peer.Untouched());
+  (* Not over a connection either that is there already. *)
+  Peer.Name("0.0.0.0"); Peer.Accept; Kit.Answer(Kit.Page("200 OK", "", "far")); Peer.HearAll; Peer.Name("0.0.0.0"); Peer.Go; ASSERT(C.Get(c, far, answer) = C.Ok); ASSERT(C.Send(c, request, answer) = C.NotEncrypted); ASSERT(Text.StartsWith(Peer.Heard(), "GET / ")); ASSERT(Peer.Heard() = ""); C.Close(c);
+  request.headers := plain; ASSERT(M.AddSecret(request.headers, "X-Key", "k") = M.Ok); Kit.Open(c); Peer.Name("0.0.0.0"); Peer.Go; ASSERT(C.Send(c, request, answer) = C.NotEncrypted); C.Close(c);
+  options := Kit.options; options.allowUnencryptedPassword := TRUE; ASSERT(C.Open(c, options) = C.Ok); Peer.Name("0.0.0.0"); Peer.Accept; Kit.Answer(Kit.Page("200 OK", "", "far")); Peer.Go; ASSERT(C.Send(c, request, answer) = C.Ok); ASSERT(Text.Contains(Peer.Heard(), "X-Key: k\r\n")); C.Close(c)
+END Credentials;
+
+PROCEDURE Words;
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO 34 DO IF ~(i IN {5..10, 12, 23}) THEN ASSERT(~Text.StartsWith(C.Describe(i), "unknown")) END END; ASSERT(C.Describe(99) = "unknown status 99")
+END Words;
+
+PROCEDURE Run*;
+BEGIN Simple; Refused; Credentials; Words
+END Run;
+END Calls.

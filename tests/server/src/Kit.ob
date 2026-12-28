@@ -1,0 +1,199 @@
+(* The server under test, and clients made of plain sockets, all in one process: whatever a client waits for, the server is
+   called meanwhile. *)
+MODULE Kit;
+IMPORT V := HTTP.Server, TCP := Net.TCP, IP := Net.IP, IO, B := Bytes, Managed := Bytes.Managed, Text, Time;
+
+CONST Fine* = "HTTP/1.1 200 OK\r\n"; Shut* = "Connection: close\r\n"; Patience = 20000;
+
+VAR
+  s*: V.Server; request*: V.Request;
+  lines: ARRAY 100 OF TCP.Stream; open: ARRAY 100 OF BOOLEAN; texts: ARRAY 100 OF STRING; ended: ARRAY 100 OF BOOLEAN;
+  clock: Time.Clock; start: Time.Instant; mark: INTEGER;
+
+PROCEDURE Encode*(text: STRING): BYTES;
+RETURN Text.Encode(text)
+END Encode;
+
+PROCEDURE Many*(text: STRING; count: INTEGER): STRING;
+VAR many: STRING;
+BEGIN ASSERT(Text.Repeat(text, count, many))
+RETURN many
+END Many;
+
+(* In ms. *)
+PROCEDURE Now(): INTEGER;
+VAR gone: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, start, gone))
+RETURN Time.InMilliseconds(gone)
+END Now;
+
+PROCEDURE Begin*;
+BEGIN mark := Now()
+END Begin;
+
+PROCEDURE Took*(): INTEGER;
+RETURN Now() - mark
+END Took;
+
+PROCEDURE Until(ms: INTEGER): INTEGER;
+RETURN Now() + ms
+END Until;
+
+PROCEDURE Over(due: INTEGER): BOOLEAN;
+RETURN Now() >= due
+END Over;
+
+(* ---- The server ---- *)
+
+PROCEDURE Open*(o: V.Options);
+BEGIN ASSERT(V.Open(s, 0, o) = V.Ok)
+END Open;
+
+PROCEDURE PortText*(): STRING;
+RETURN Text.FromInt(V.Port(s))
+END PortText;
+
+(* No request comes in this time. *)
+PROCEDURE Rest*(ms: INTEGER);
+BEGIN ASSERT(V.Next(s, ms, request) = V.TimedOut)
+END Rest;
+
+(* The next request, as its method, path and body, or why there is none, so that the caller's line says what failed. *)
+PROCEDURE Await*(): STRING;
+VAR text: STRING; at, status: INTEGER;
+BEGIN
+  status := V.Next(s, Patience, request);
+  IF status # V.Ok THEN text := "no request: " + V.Describe(status) ELSE ASSERT(Text.Decode(request.body, text, at) = 0); text := request.method + " " + request.path + " " + text END
+RETURN text
+END Await;
+
+PROCEDURE Reply*(text: STRING);
+BEGIN ASSERT(V.Reply(s, request, 200, "", Encode(text)) = V.Ok)
+END Reply;
+
+PROCEDURE ReplyTo*(r: V.Request; text: STRING);
+BEGIN ASSERT(V.Reply(s, r, 200, "", Encode(text)) = V.Ok)
+END ReplyTo;
+
+(* ---- The clients, by number ---- *)
+
+PROCEDURE DialAt*(i: INTEGER; address: STRING; port: INTEGER): BOOLEAN;
+VAR a: IP.Address; place: IP.Endpoint; code: INTEGER; due: INTEGER; ignored: INTEGER;
+BEGIN
+  ASSERT(~open[i]); ASSERT(IP.Parse(address, a) & IP.MakeEndpoint(a, port, place)); code := TCP.Connect(lines[i], place); due := Until(5000);
+  WHILE (code = IO.WouldBlock) & ~Over(due) DO code := TCP.Finish(lines[i]) END;
+  open[i] := code = IO.Ok; texts[i] := ""; ended[i] := FALSE; IF ~open[i] THEN ignored := TCP.Close(lines[i]) END
+RETURN open[i]
+END DialAt;
+
+PROCEDURE Dial*(i: INTEGER);
+BEGIN ASSERT(DialAt(i, "127.0.0.1", V.Port(s)))
+END Dial;
+
+PROCEDURE Hang*(i: INTEGER);
+BEGIN IF open[i] THEN open[i] := FALSE; ASSERT(TCP.Close(lines[i]) = IO.Ok) END
+END Hang;
+
+(* Send no more, but listen. *)
+PROCEDURE Finish*(i: INTEGER);
+BEGIN ASSERT(TCP.ShutdownWrite(lines[i]) = IO.Ok)
+END Finish;
+
+(* Send what goes without waiting. Gives how much that was. *)
+PROCEDURE Push*(i: INTEGER; data: BYTES; from: INTEGER): INTEGER;
+VAR block: ARRAY 16384 OF BYTE; part: B.Range; n, code: INTEGER;
+BEGIN
+  part.start := from; part.count := LEN(data) - from; IF part.count > LEN(block) THEN part.count := LEN(block) END;
+  ASSERT(Managed.CopyFrom(data, part, block, 0)); code := TCP.WriteSome(lines[i], block, 0, part.count, n); IF (code # IO.Ok) & (code # IO.WouldBlock) THEN n := -1 END
+RETURN n
+END Push;
+
+PROCEDURE Say*(i: INTEGER; text: STRING);
+VAR data: BYTES;
+BEGIN data := Encode(text); ASSERT(Push(i, data, 0) = LEN(data))
+END Say;
+
+PROCEDURE HasEnded*(i: INTEGER): BOOLEAN;
+RETURN ended[i]
+END HasEnded;
+
+(* It may be too late for this. *)
+PROCEDURE TrySay*(i: INTEGER; text: STRING);
+BEGIN IF Push(i, Encode(text), 0) < 0 THEN END
+END TrySay;
+
+(* The program is busy with something else. *)
+PROCEDURE Sleep*(ms: INTEGER);
+VAR due: INTEGER;
+BEGIN due := Until(ms); WHILE ~Over(due) DO END
+END Sleep;
+
+(* Take what is there, at most count bytes. *)
+PROCEDURE Listen*(i, count: INTEGER);
+VAR block: ARRAY 65536 OF BYTE; part: B.Range; code, at, room: INTEGER; text: STRING;
+BEGIN
+  room := count; IF room > LEN(block) THEN room := LEN(block) END;
+  code := TCP.ReadSome(lines[i], block, 0, room, part.count);
+  IF code = IO.Ok THEN ASSERT(Text.DecodeField(block, part, text, at) = 0); texts[i] := texts[i] + text ELSIF code # IO.WouldBlock THEN ended[i] := TRUE END
+END Listen;
+
+(* Whether a request comes. If the server refuses what client i sent, it ends that connection, and so there is no need to wait for a time. *)
+PROCEDURE Comes*(i: INTEGER): BOOLEAN;
+VAR due: INTEGER; comes: BOOLEAN;
+BEGIN due := Until(Patience); WHILE ~comes & ~ended[i] & ~Over(due) DO comes := V.Next(s, 1, request) = V.Ok; IF ~comes THEN Listen(i, 65536) END END
+RETURN comes
+END Comes;
+
+(* All that came, without the Date, which is another one each time. Empties it. *)
+PROCEDURE Taken*(i: INTEGER): STRING;
+VAR text, left, right, rest: STRING;
+BEGIN
+  text := texts[i]; texts[i] := "";
+  WHILE Text.Cut(text, "\r\nDate: ", left, right) & Text.Cut(right, " GMT\r\n", rest, right) DO ASSERT(LEN(rest) = 25); text := left + "\r\n" + right END
+RETURN text
+END Taken;
+
+(* Exactly this comes. *)
+PROCEDURE Hears*(i: INTEGER; text: STRING): BOOLEAN;
+VAR due: INTEGER; size, dates: INTEGER; got: STRING;
+BEGIN
+  due := Until(Patience); size := LEN(text); dates := Text.Count(text, "HTTP/1.1 ") - Text.Count(text, " 100 Continue"); size := size + 37 * dates;
+  WHILE (LEN(texts[i]) < size) & ~ended[i] & ~Over(due) DO Listen(i, 65536); IF LEN(texts[i]) < size THEN Rest(1) END END;
+  got := Taken(i)
+RETURN got = text
+END Hears;
+
+(* The connection ends, and nothing comes before that but what Taken gives then. *)
+PROCEDURE Ends*(i: INTEGER): BOOLEAN;
+VAR due: INTEGER; done: BOOLEAN;
+BEGIN
+  due := Until(Patience); WHILE ~ended[i] & ~Over(due) DO Listen(i, 65536); IF ~ended[i] THEN Rest(1) END END; done := ended[i];
+  IF done THEN Hang(i) END
+RETURN done
+END Ends;
+
+(* The same without the server, which is closed. *)
+PROCEDURE HearAll*(i: INTEGER);
+VAR due: INTEGER;
+BEGIN due := Until(Patience); WHILE ~ended[i] & ~Over(due) DO Listen(i, 65536) END; ASSERT(ended[i]); Hang(i)
+END HearAll;
+
+PROCEDURE Before*(text, mark: STRING): STRING;
+VAR left, right: STRING;
+BEGIN ASSERT(Text.Cut(text, mark, left, right))
+RETURN left
+END Before;
+
+(* It is open, and nothing came. *)
+PROCEDURE IsQuiet*(i: INTEGER): BOOLEAN;
+BEGIN Listen(i, 100)
+RETURN ~ended[i] & (LEN(texts[i]) = 0)
+END IsQuiet;
+
+PROCEDURE Close*;
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(open) - 1 DO Hang(i) END; ASSERT(V.Close(s, 1000) = V.Ok)
+END Close;
+
+BEGIN Time.Now(clock, start)
+END Kit.

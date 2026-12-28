@@ -1,0 +1,29 @@
+(* The other half of this library over a real connection: HTTP.ServerProtocol says what it was asked for. *)
+MODULE Host;
+IMPORT Sockets, S := HTTP.ServerProtocol, M := HTTP.Message, TCP := Net.TCP, Managed := Bytes.Managed, B := Bytes, Text;
+
+PROCEDURE Send(VAR client: TCP.Stream; VAR s: S.Session);
+VAR block: ARRAY 5000 OF BYTE; n: INTEGER; piece: BYTES;
+BEGIN
+  WHILE S.Step(s) = S.Sending DO S.Output(s, block, n); ASSERT(Managed.Freeze(block, n, piece) = Managed.Ok); IF Sockets.Write(client, piece) THEN S.Sent(s, n) ELSE S.Stop(s, S.Lost) END END
+END Send;
+
+PROCEDURE Serve*(VAR client: TCP.Stream);
+VAR s: S.Session; setup: S.Setup; request: M.Request; headers: M.Headers; block: ARRAY 16384 OF BYTE; data, body, piece: BYTES; part: B.Range; at, used, i: INTEGER; kind: STRING;
+BEGIN
+  setup.maxBody := 10000000; ASSERT(S.Open(s, setup) = S.Ok);
+  WHILE S.Step(s) # S.Over DO
+    data := Sockets.Some(client, LEN(block)); at := 0; FOR i := 0 TO LEN(data) - 1 DO block[i] := data[i] END;
+    IF LEN(data) = 0 THEN S.Ended(s) END;
+    WHILE at < LEN(data) DO
+      S.Feed(s, block, at, LEN(data) - at, used, part); INC(at, used);
+      IF part.count > 0 THEN ASSERT(Managed.FreezeRange(block, part.start + part.count, part, piece) = Managed.Ok); body := body + piece END;
+      IF S.Step(s) = S.Ready THEN
+        ASSERT(S.GetRequest(s, request) = S.Ok); ASSERT(M.Find(request.headers, "Content-Type", kind) OR (LEN(kind) = 0));
+        ASSERT(S.Reply(s, 200, headers, Text.Encode(request.method + " " + request.target + " " + request.path + " " + kind + "\n") + body) = S.Ok); piece := BYTES(""::bytes); body := piece; kind := ""
+      END;
+      Send(client, s)
+    END
+  END
+END Serve;
+END Host.

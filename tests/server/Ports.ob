@@ -1,0 +1,15 @@
+MODULE Main;
+(* Another program at 127.0.0.1 would get what "localhost" leads to, while a server that is open to the network gets the rest. So the
+   port is taken. Only for macOS: Linux does not let both have it anyway, whether the server looks or not. *)
+IMPORT Server := HTTP.Server, TCP := Net.TCP, IP := Net.IP, IO;
+
+PROCEDURE main(): INTEGER;
+VAR server: Server.Server; options: Server.Options; other: TCP.Listener; place: IP.Endpoint; address: IP.Address; port: INTEGER;
+BEGIN
+  ASSERT(IP.Parse("127.0.0.1", address) & IP.MakeEndpoint(address, 0, place)); ASSERT(TCP.Listen(other, place, 1) = IO.Ok);
+  ASSERT(TCP.Port(other, port) = IO.Ok);
+  Server.Defaults(options); options.allowNetwork := TRUE; options.hosts := "*"; ASSERT(Server.Open(server, port, options) = Server.PortTaken);
+  ASSERT(TCP.CloseListener(other) = IO.Ok); ASSERT(Server.Open(server, port, options) = Server.Ok); ASSERT(Server.Close(server, 0) = Server.Ok)
+RETURN 0
+END main;
+END Main.

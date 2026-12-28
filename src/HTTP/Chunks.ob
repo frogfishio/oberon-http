@@ -1,0 +1,143 @@
+MODULE HTTP;
+IMPORT Syntax := HTTP.Internal.Syntax, Bytes;
+
+(* Where a line before a chunk is, as in 1f;name="value". Blanks may stand before a separator and after it, but not at the end
+   of the line. A trailer uses the first three only. *)
+CONST
+  LineStart = 0; InSize = 1; InName = 1; InValue = 2;
+  BeforeSemicolon = 3; AfterSemicolon = 4; InWord = 5; AfterWord = 6; AfterEquals = 7; InToken = 8; InQuotes = 9; Escaped = 10; AfterQuotes = 11;
+
+PROCEDURE ChunkDigit(ch: INTEGER): INTEGER;
+VAR d: INTEGER;
+BEGIN
+  IF (ch >= 48) & (ch <= 57) THEN d := ch - 48
+  ELSIF (ch >= 65) & (ch <= 70) THEN d := ch - 55
+  ELSIF (ch >= 97) & (ch <= 102) THEN d := ch - 87
+  ELSE d := -1
+  END;
+  RETURN d
+END ChunkDigit;
+
+PROCEDURE ChunkText(ch: INTEGER): BOOLEAN;
+BEGIN RETURN (ch = 9) OR ((ch >= 32) & (ch # 127)) END ChunkText;
+
+(* One byte of what follows the size. *)
+PROCEDURE Extension(VAR p: Frame; ch: INTEGER): INTEGER;
+VAR ok: BOOLEAN; code: INTEGER;
+BEGIN
+  ok := TRUE;
+  IF p.at = InQuotes THEN IF ch = 34 THEN p.at := AfterQuotes ELSIF ch = 92 THEN p.at := Escaped END
+  ELSIF p.at = Escaped THEN p.at := InQuotes
+  ELSIF Syntax.White(ch) THEN
+    IF p.at = InWord THEN p.at := AfterWord ELSIF (p.at = InSize) OR (p.at = InToken) OR (p.at = AfterQuotes) THEN p.at := BeforeSemicolon END
+  ELSIF p.at = AfterSemicolon THEN ok := Syntax.IsNameByte(ch); p.at := InWord
+  ELSIF p.at = AfterEquals THEN IF ch = 34 THEN p.at := InQuotes ELSE ok := Syntax.IsNameByte(ch); p.at := InToken END
+  ELSIF ch = 59 THEN p.at := AfterSemicolon
+  ELSIF (ch = 61) & ((p.at = InWord) OR (p.at = AfterWord)) THEN p.at := AfterEquals
+  ELSE ok := ((p.at = InWord) OR (p.at = InToken)) & Syntax.IsNameByte(ch) END;
+  IF ok THEN code := NeedMore ELSE code := Malformed END;
+  RETURN code
+END Extension;
+
+PROCEDURE SizeByte(VAR p: Frame; ch: INTEGER): INTEGER;
+VAR code, d, room: INTEGER;
+BEGIN
+  code := NeedMore; d := ChunkDigit(ch);
+  IF (d >= 0) & (p.at <= InSize) THEN
+    p.at := InSize; room := p.limit - p.total;
+    (* Check the cumulative decoded limit before multiplying. *)
+    IF (p.size > room DIV 16) OR ((p.size = room DIV 16) & (d > room MOD 16)) THEN code := TooLarge ELSE p.size := 16 * p.size + d END;   (* LIMITS.md#fixed-by-the-standards *)
+    (* Zeros before the size could go on for ever. *)
+    IF p.size = 0 THEN INC(p.extra) END
+  ELSIF p.at = LineStart THEN code := Malformed
+  ELSE INC(p.extra); code := Extension(p, ch) END;
+  IF (code = NeedMore) & (p.extra > p.most) THEN code := TooLarge END;
+  RETURN code
+END SizeByte;
+
+PROCEDURE SizeEnd(VAR p: Frame): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := NeedMore;
+  IF (p.at # InSize) & (p.at # InWord) & (p.at # InToken) & (p.at # AfterQuotes) THEN code := Malformed
+  ELSIF p.size = 0 THEN p.state := TrailerState
+  ELSE p.remaining := p.size; p.state := DataState END;
+  RETURN code
+END SizeEnd;
+
+(* A trailer is read and forgotten. One that would frame the message, or say whom it is for, is refused. *)
+PROCEDURE TrailerByte(VAR p: Frame; ch: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := NeedMore;
+  IF p.at = InValue THEN
+  ELSIF Syntax.IsNameByte(ch) THEN
+    p.at := InName; IF p.wordUsed < Word THEN p.word[p.wordUsed] := ch; INC(p.wordUsed) END
+  ELSIF (p.at = LineStart) OR (ch # 58) THEN code := Malformed
+  ELSIF Named(p.word, 0, p.wordUsed, LengthName) OR Named(p.word, 0, p.wordUsed, TransferName)
+      OR Named(p.word, 0, p.wordUsed, HostName) OR Named(p.word, 0, p.wordUsed, ConnectionName)
+      OR Named(p.word, 0, p.wordUsed, TrailerName) OR Named(p.word, 0, p.wordUsed, UpgradeName)
+      OR Named(p.word, 0, p.wordUsed, ExpectName) OR Named(p.word, 0, p.wordUsed, TEName) THEN
+    code := Malformed
+  ELSE p.at := InValue END;
+  RETURN code
+END TrailerByte;
+
+PROCEDURE TrailerEnd(VAR p: Frame): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := NeedMore;
+  IF p.at = LineStart THEN p.state := CompleteState; code := Done ELSIF p.at # InValue THEN code := Malformed END;
+  RETURN code
+END TrailerEnd;
+
+PROCEDURE ChunkLineByte(VAR p: Frame; ch: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := NeedMore;
+  IF p.state = TrailerState THEN
+    IF p.trailerBytes = p.most THEN code := TooLarge ELSE INC(p.trailerBytes) END
+  END;
+  IF code = NeedMore THEN
+    IF p.sawCR THEN
+      p.sawCR := FALSE;
+      IF ch # 10 THEN code := Malformed
+      ELSIF p.state = SizeState THEN code := SizeEnd(p)
+      ELSE code := TrailerEnd(p)
+      END;
+      p.at := LineStart; p.size := 0; p.wordUsed := 0
+    ELSIF ch = 13 THEN p.sawCR := TRUE
+    ELSIF ~ChunkText(ch) THEN code := Malformed
+    ELSIF p.state = SizeState THEN code := SizeByte(p, ch)
+    ELSE code := TrailerByte(p, ch)
+    END
+  END;
+  RETURN code
+END ChunkLineByte;
+
+PROCEDURE Chunks(VAR p: Frame; src: ARRAY OF BYTE; VAR pos: INTEGER;
+                 limit: INTEGER; VAR body: Bytes.Range): INTEGER;
+VAR code, n, ch: INTEGER;
+BEGIN
+  code := NeedMore;
+  WHILE (code = NeedMore) & (pos < limit) DO
+    IF p.state = DataState THEN
+      n := limit - pos;
+      IF n > p.remaining THEN n := p.remaining END;
+      body.start := pos; body.count := n;
+      INC(pos, n); INC(p.total, n); DEC(p.remaining, n);
+      IF p.remaining = 0 THEN p.state := CRState END;
+      code := Body
+    ELSE
+      ch := src[pos]; INC(pos);
+      IF p.state = CRState THEN
+        IF ch = 13 THEN p.state := LFState ELSE code := Malformed END
+      ELSIF p.state = LFState THEN
+        IF ch = 10 THEN p.state := SizeState ELSE code := Malformed END
+      ELSE code := ChunkLineByte(p, ch)
+      END
+    END
+  END;
+  RETURN code
+END Chunks;
+END HTTP.

@@ -1,0 +1,16 @@
+[package]
+name = "@oberon/http"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "HTTP: a server, a client, both sides of a connection without a socket, and a strict incremental parser and response writer without a heap."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]
+
+[dependencies]
+"@oberon/dns" = "^1.0.0"
+"@oberon/stdlib" = "^1.0.0"
+"@oberon/tls" = "^1.0.0"
+"@oberon/uri" = "^1.0.0"

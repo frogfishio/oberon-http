@@ -1,0 +1,104 @@
+MODULE Answers;
+(* Requests as the program sees them, and answers as the client sees them. *)
+IMPORT V := HTTP.Server, M := HTTP.Message, Kit;
+
+CONST Host = "Host: localhost:"; Fine = Kit.Fine; Shut = Kit.Shut;
+
+VAR host: STRING; s: V.Server;
+
+PROCEDURE Get(path: STRING): STRING;
+RETURN "GET " + path + " HTTP/1.1\r\n" + host + "\r\n"
+END Get;
+
+PROCEDURE Plain;
+VAR value: STRING; none, first: V.Request; h: M.Headers; i: INTEGER;
+BEGIN
+  Kit.Dial(0); Kit.Say(0, Get("/tide%20north?day=1&place=a+b")); ASSERT(Kit.Await() = "GET /tide north "); ASSERT(M.Query(Kit.request, "place", value)); ASSERT(value = "a b"); ASSERT(Kit.request.target = "/tide%20north?day=1&place=a+b"); ASSERT(host = "Host: " + Kit.request.host + "\r\n");
+  (* What cannot be sent is refused as a whole, and the program can still reply. *)
+  first := Kit.request;
+  ASSERT(V.Reply(s, first, 200, "text/plain\r\nX: 1", Kit.Encode("a")) = V.InvalidHeader); ASSERT(V.Reply(s, first, 200, "text/plain\n", Kit.Encode("a")) = V.InvalidHeader); ASSERT(M.Add(h, "Location", "/a\r\nX: 1") = V.InvalidHeader); ASSERT(M.Add(h, "Connection", "close") = V.InvalidHeader);
+  ASSERT(V.Reply(s, first, 100, "", Kit.Encode("")) = V.InvalidRange); ASSERT(V.Reply(s, first, 700, "", Kit.Encode("")) = V.InvalidRange); ASSERT(V.Reply(s, first, 204, "", Kit.Encode("a")) = V.InvalidRange); ASSERT(V.Reply(s, first, 205, "", Kit.Encode("")) = V.Unsupported);
+  FOR i := 1 TO 3 DO ASSERT(M.Add(h, "X", Kit.Many("a", 3000)) = M.Ok) END; ASSERT(V.Send(s, first, 200, h, Kit.Encode("a")) = V.TooLarge); ASSERT(V.WriteAndWait(s, first, Kit.Encode("a")) = V.InvalidState); ASSERT(V.End(s, first) = V.InvalidState); Kit.Rest(20); ASSERT(Kit.IsQuiet(0));
+  ASSERT(V.Reply(s, first, 200, "text/plain", Kit.Encode("hello")) = V.Ok); ASSERT(Kit.Hears(0, Fine + "Content-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello"));
+  (* Once. *)
+  ASSERT(V.Reply(s, first, 200, "", Kit.Encode("again")) = V.InvalidState); ASSERT(V.Reply(s, none, 200, "", Kit.Encode("a")) = V.InvalidState);
+  Kit.Say(0, "POST /new HTTP/1.1\r\n" + host + "Content-Length: 5\r\n\r\nhe"); Kit.Rest(20); Kit.Say(0, "llo"); ASSERT(Kit.Await() = "POST /new hello"); ASSERT(V.Reply(s, first, 200, "", Kit.Encode("again")) = V.InvalidState);
+  h := none.headers; ASSERT(M.Add(h, "Location", "/new/7") = M.Ok); ASSERT(V.Send(s, Kit.request, 201, h, Kit.Encode("")) = V.Ok); ASSERT(Kit.Hears(0, "HTTP/1.1 201 Created\r\nLocation: /new/7\r\nContent-Length: 0\r\n\r\n"));
+  Kit.Say(0, "HEAD / HTTP/1.1\r\n" + host + "\r\n"); ASSERT(Kit.Await() = "HEAD / "); Kit.Reply("hello"); ASSERT(Kit.Hears(0, Fine + "Content-Length: 5\r\n\r\n")); Kit.Rest(20); ASSERT(Kit.IsQuiet(0));
+  Kit.Say(0, "PUT / HTTP/1.1\r\n" + host + "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"); ASSERT(Kit.Await() = "PUT / abcde"); Kit.Reply(""); ASSERT(Kit.Hears(0, Fine + "Content-Length: 0\r\n\r\n"));
+  (* The body of one request is not in the next one. *)
+  Kit.Say(0, Get("/")); ASSERT(Kit.Await() = "GET / "); Kit.Reply(""); ASSERT(Kit.Hears(0, Fine + "Content-Length: 0\r\n\r\n"));
+  Kit.Say(0, "POST / HTTP/1.1\r\n" + host + "Expect: 100-continue\r\nContent-Length: 2\r\n\r\n"); ASSERT(Kit.Hears(0, "HTTP/1.1 100 Continue\r\n\r\n")); Kit.Say(0, "ab"); ASSERT(Kit.Await() = "POST / ab"); Kit.Reply(""); ASSERT(Kit.Hears(0, Fine + "Content-Length: 0\r\n\r\n"));
+  Kit.Say(0, "GET / HTTP/1.1\r\n" + host + Shut + "\r\n"); ASSERT(Kit.Await() = "GET / "); Kit.Reply("x"); ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = Fine + "Content-Length: 1\r\n" + Shut + "\r\nx")
+END Plain;
+
+(* Several at once, answered in another order. Those on one connection keep theirs. *)
+PROCEDURE Order;
+VAR r: ARRAY 4 OF V.Request; i: INTEGER;
+BEGIN
+  FOR i := 0 TO 2 DO Kit.Dial(i); Kit.Say(i, Get("/" + STR(CHR(97 + i)))); ASSERT(Kit.Await() = "GET /" + STR(CHR(97 + i)) + " "); r[i] := Kit.request END;
+  Kit.Rest(30); Kit.ReplyTo(r[2], "c"); ASSERT(Kit.Hears(2, Fine + "Content-Length: 1\r\n\r\nc")); ASSERT(Kit.IsQuiet(0) & Kit.IsQuiet(1));
+  Kit.Say(2, Get("/d") + Get("/e")); ASSERT(Kit.Await() = "GET /d "); r[3] := Kit.request; Kit.Rest(20); Kit.ReplyTo(r[0], "a"); ASSERT(Kit.Hears(0, Fine + "Content-Length: 1\r\n\r\na"));
+  Kit.ReplyTo(r[3], "d"); ASSERT(Kit.Await() = "GET /e "); Kit.Reply("e"); ASSERT(Kit.Hears(2, Fine + "Content-Length: 1\r\n\r\nd" + Fine + "Content-Length: 1\r\n\r\ne")); Kit.ReplyTo(r[1], "b"); ASSERT(Kit.Hears(1, Fine + "Content-Length: 1\r\n\r\nb"));
+  FOR i := 0 TO 2 DO Kit.Hang(i) END
+END Order;
+
+(* What never reaches the program. *)
+PROCEDURE Refused;
+VAR data: BYTES; at, n: INTEGER; text: STRING;
+BEGIN
+  Kit.Dial(0); Kit.Say(0, "GET / HTTP/1.1\r\nHost: tide.example\r\n\r\n"); ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = "HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\n" + Shut + "\r\n");
+  Kit.Dial(0); Kit.Say(0, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"); ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = "HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\n" + Shut + "\r\n");
+  Kit.Dial(0); Kit.Say(0, "GET /../a HTTP/1.1\r\n" + host + "\r\n"); ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n" + Shut + "\r\n");
+  (* It goes on sending what nobody takes, and still hears why. *)
+  Kit.Dial(0); data := Kit.Encode("POST / HTTP/1.1\r\n" + host + "Content-Length: 3000000\r\n\r\n" + Kit.Many("a", 3000000)); WHILE at < LEN(data) DO n := Kit.Push(0, data, at); ASSERT(n >= 0); INC(at, n); Kit.Rest(0) END; Kit.Finish(0);
+  ASSERT(Kit.Ends(0)); text := Kit.Taken(0); ASSERT(text = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n" + Shut + "\r\n")
+END Refused;
+
+(* The names under which a program on this computer finds the server, and HTTP/1.0. *)
+PROCEDURE Names;
+VAR port: STRING;
+BEGIN
+  port := Kit.PortText();
+  Kit.Dial(0); Kit.Say(0, "GET / HTTP/1.1\r\nHost: 127.0.0.1:" + port + "\r\n\r\n"); ASSERT(Kit.Await() = "GET / "); Kit.Reply(""); Kit.Hang(0);
+  ASSERT(Kit.DialAt(0, "::1", V.Port(s))); Kit.Say(0, "GET / HTTP/1.1\r\nHost: [::1]:" + port + "\r\n\r\n"); ASSERT(Kit.Await() = "GET / "); Kit.Reply("six"); ASSERT(Kit.Hears(0, Fine + "Content-Length: 3\r\n\r\nsix")); Kit.Hang(0);
+  Kit.Dial(0); Kit.Say(0, "GET / HTTP/1.0\r\n" + host + "\r\n"); ASSERT(Kit.Await() = "GET / "); Kit.Reply("old"); ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = Fine + "Content-Length: 3\r\n" + Shut + "\r\nold");
+  Kit.Dial(0); Kit.Say(0, "GET / HTTP/1.0\r\n" + host + "Connection: keep-alive\r\n\r\n"); ASSERT(Kit.Await() = "GET / "); Kit.Reply("old"); ASSERT(Kit.Hears(0, Fine + "Connection: keep-alive\r\nContent-Length: 3\r\n\r\nold")); Kit.Hang(0);
+  (* It ends its side at once, as nc does. *)
+  Kit.Dial(0); Kit.Say(0, Get("/")); Kit.Finish(0); ASSERT(Kit.Await() = "GET / "); Kit.Rest(20); Kit.Reply("nc"); ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = Fine + "Content-Length: 2\r\n\r\nnc")
+END Names;
+
+PROCEDURE Open(o: V.Options);
+BEGIN Kit.Open(o); s := Kit.s; host := Host + Kit.PortText() + "\r\n"
+END Open;
+
+(* Web pages of other places. Which of them count as elsewhere is in tests/protocol; here is what the server takes for its own. *)
+PROCEDURE Pages;
+VAR o: V.Options; port: STRING;
+
+  PROCEDURE Sent(origin: STRING): STRING;
+  VAR yes: STRING;
+  BEGIN yes := "yes"; Kit.Dial(0); Kit.Say(0, "POST / HTTP/1.1\r\n" + host + "Origin: " + origin + "\r\nContent-Length: 2\r\n\r\nhi"); IF Kit.Comes(0) THEN Kit.Reply(""); ASSERT(Kit.Hears(0, Fine + "Content-Length: 0\r\n\r\n")); Kit.Hang(0) ELSE ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n" + Shut + "\r\n"); yes := "no" END
+  RETURN yes
+  END Sent;
+
+  PROCEDURE Open(hosts, origins: STRING);
+  BEGIN V.Defaults(o); o.hosts := hosts; o.origins := origins; Kit.Open(o); port := ":" + Kit.PortText()
+  END Open;
+
+BEGIN
+  Open("", ""); host := "Host: localhost" + port + "\r\n"; ASSERT(Sent("http://localhost" + port) = "yes"); ASSERT(Sent("http://127.0.0.1" + port) = "yes"); ASSERT(Sent("http://[::1]" + port) = "yes"); ASSERT(Sent("null") = "no"); ASSERT(Sent("http://localhost:1") = "no"); ASSERT(Sent("http://localhost") = "no"); ASSERT(Sent("https://localhost" + port) = "no"); ASSERT(Sent("http://localhost" + port + "0") = "no"); ASSERT(Sent("http://localhost.evil" + port) = "no"); Kit.Close;
+  Open("tide.example shop.example:81", ""); host := "Host: tide.example\r\n"; ASSERT(Sent("http://tide.example" + port) = "yes"); ASSERT(Sent("http://shop.example:81") = "yes"); ASSERT(Sent("http://tide.example") = "no"); ASSERT(Sent("http://shop.example" + port) = "no"); ASSERT(Sent("https://tide.example") = "no"); Kit.Close;
+  (* Behind a proxy with TLS. *)
+  Open("tide.example", "https://tide.example http://localhost:3000"); ASSERT(Sent("https://tide.example") = "yes"); ASSERT(Sent("http://localhost:3000") = "yes"); ASSERT(Sent("http://tide.example" + port) = "yes"); ASSERT(Sent("https://tide.example.evil") = "no"); Kit.Close;
+  Open("*", ""); ASSERT(Sent("http://tide.example") = "yes"); ASSERT(Sent("http://b") = "no"); Kit.Close; Open("", "*"); host := "Host: localhost" + port + "\r\n"; ASSERT(Sent("http://b") = "yes"); ASSERT(Sent("null") = "yes"); Kit.Close
+END Pages;
+
+PROCEDURE Run*;
+VAR o: V.Options;
+BEGIN
+  V.Defaults(o); Open(o); Plain; Order; Refused; Names; Kit.Close;  Pages;
+  o.hosts := "tide.example  My_Service:8080"; Open(o); Kit.Dial(0); Kit.Say(0, "GET / HTTP/1.1\r\nHost: TIDE.example:99\r\n\r\n"); ASSERT(Kit.Await() = "GET / "); Kit.Reply(""); Kit.Hang(0); Kit.Dial(0); Kit.Say(0, "GET / HTTP/1.1\r\n" + host + "\r\n"); ASSERT(Kit.Ends(0)); Kit.Close;
+  o.hosts := "*"; Open(o); Kit.Dial(0); Kit.Say(0, "GET / HTTP/1.1\r\nHost: any.example\r\n\r\n"); ASSERT(Kit.Await() = "GET / "); Kit.Reply(""); Kit.Hang(0); Kit.Close
+END Run;
+END Answers.

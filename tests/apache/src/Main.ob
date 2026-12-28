@@ -1,0 +1,99 @@
+MODULE Main;
+(* HTTP.Client against Apache httpd on this computer, which knows nothing of this library. Not one of the usual tests, because it
+   needs httpd. It takes three words: a folder that may be written, as a whole path, httpd, and the folder with its
+   modules. On macOS:
+
+     apache /tmp/new-folder /usr/sbin/httpd /usr/libexec/apache2 *)
+IMPORT C := HTTP.Client, M := HTTP.Message, P := Process.Children, Process, Files := IO.Files, Dirs := IO.Directories, TCP := Net.TCP, IP := Net.IP, Console := IO.Console, IO, Text;
+
+VAR work, base: STRING; port: INTEGER; answer: C.Answer; c: C.Client;
+
+PROCEDURE Word(i: INTEGER): STRING;
+VAR word: STRING;
+BEGIN ASSERT(Process.Argument(i, word) = Process.Ok)
+RETURN word
+END Word;
+
+PROCEDURE Put(name, text: STRING);
+VAR report: Files.Report;
+BEGIN ASSERT(Files.WriteText(work + name, text, report) = IO.Ok)
+END Put;
+
+PROCEDURE Folder(name: STRING);
+VAR why: INTEGER;
+BEGIN ASSERT(Dirs.Ensure(work + name, why) = IO.Ok)
+END Folder;
+
+PROCEDURE FreePort(): INTEGER;
+VAR listener: TCP.Listener; address: IP.Address; endpoint: IP.Endpoint; port: INTEGER;
+BEGIN ASSERT(IP.Parse("127.0.0.1", address)); ASSERT(IP.MakeEndpoint(address, 0, endpoint)); ASSERT(TCP.Listen(listener, endpoint, 1) = IO.Ok); ASSERT(TCP.Port(listener, port) = IO.Ok); ASSERT(TCP.CloseListener(listener) = IO.Ok)
+RETURN port
+END FreePort;
+
+PROCEDURE Settings(modules: STRING): STRING;
+VAR list, name, text: STRING; scan: Text.Scanner;
+BEGIN
+  list := "mpm_prefork unixd authz_core authn_core authn_file auth_basic authz_user alias dir mime include dav dav_fs headers";
+  ASSERT(Text.Fields(list, " ", scan)); WHILE Text.NextField(scan, name) DO text := text + "LoadModule " + name + "_module \"" + modules + "/mod_" + name + ".so\"\n" END
+RETURN text + "ServerRoot \"" + work + "\"\nServerName 127.0.0.1\nListen 127.0.0.1:" + Text.FromInt(port) + "\nPidFile \"" + work + "/pid\"\nErrorLog \"" + work + "/errors\"\nDocumentRoot \"" + work + "/www\"\n"
+  + "TypesConfig /dev/null\nAddType text/plain .txt\nAddType text/html .shtml\nAddOutputFilter INCLUDES .shtml\nKeepAlive On\nKeepAliveTimeout 1\nMaxKeepAliveRequests 3\nDavLockDB \"" + work + "/lock\"\n"
+  + "<Directory \"" + work + "/www\">\nOptions +Includes\nRequire all granted\n</Directory>\n<Directory \"" + work + "/www/dav\">\nDav On\n</Directory>\n<Directory \"" + work + "/www/closed\">\nAuthType Basic\nAuthName tide\nAuthUserFile \"" + work + "/users\"\nRequire valid-user\n</Directory>\n"
+  + "Redirect 302 /go \"http://localhost:" + Text.FromInt(port) + "/closed/a.txt\"\nHeader always set Location \"/caf\u{E9} [1].txt?a|b\" \"expr=%{REQUEST_URI} == '/raw'\"\nRedirect 302 /raw /nowhere\nRedirect 302 /circle /circle\n"
+END Settings;
+
+PROCEDURE Is(status, code: INTEGER; body: STRING): BOOLEAN;
+VAR text: STRING; at: INTEGER;
+BEGIN ASSERT(Text.Decode(answer.body, text, at) = 0)
+RETURN (status = C.Ok) & (answer.code = code) & (text = body)
+END Is;
+
+(* Until httpd listens. *)
+PROCEDURE Await;
+VAR tries: INTEGER; status: INTEGER;
+BEGIN REPEAT status := C.Get(c, base + "/a.txt", answer); INC(tries) UNTIL (status = C.Ok) OR (tries = 20000); ASSERT(status = C.Ok)
+END Await;
+
+PROCEDURE Check;
+VAR i: INTEGER; big, text, value: STRING; report: Files.Report; request: C.Request; copy: BYTES;
+BEGIN
+  FOR i := 1 TO 10 DO ASSERT(Is(C.Get(c, base + "/a.txt", answer), 200, "one\n")) END; ASSERT(M.Find(answer.headers, "content-type", value)); ASSERT(Text.StartsWith(value, "text/plain")); ASSERT(M.Find(answer.headers, "Server", value)); ASSERT(Text.StartsWith(value, "Apache"));
+  ASSERT(Is(C.Get(c, base + "/empty.txt", answer), 200, "")); ASSERT(Is(C.Get(c, base + "/a%20b.txt?x[1]=|", answer), 200, "blank\n")); ASSERT(C.Get(c, base + "/none", answer) = C.Ok); ASSERT(answer.code = 404); ASSERT(Text.Contains(Text.FromInt(LEN(answer.body)), "") & (LEN(answer.body) > 50));
+  ASSERT(C.Get(c, base + "/closed/a.txt", answer) = C.Ok); ASSERT(answer.code = 401);
+  (* Large ones, with a length and in chunks. *)
+  ASSERT(Text.Repeat("0123456789abcde\n", 1000000, big)); Put("/www/big.txt", big); ASSERT(C.Save(c, base + "/big.txt", work + "/copy", answer) = C.Ok); ASSERT(answer.saved = 16000000); ASSERT(Files.ReadAll(work + "/copy", 20000000, copy, report) = IO.Ok); ASSERT(copy = Text.Encode(big));
+  ASSERT(C.Save(c, base + "/part.shtml", work + "/copy", answer) = C.Ok); ASSERT(M.Find(answer.headers, "Transfer-Encoding", value)); ASSERT(value = "chunked"); ASSERT(Files.ReadAll(work + "/copy", 20000000, copy, report) = IO.Ok); ASSERT(copy = Text.Encode("<" + big + ">\n")); ASSERT(C.Save(c, base + "/none", work + "/copy", answer) = C.NotSaved); ASSERT(answer.code = 404);
+  (* Methods with and without a body. *)
+  request.method := "HEAD"; request.url := base + "/big.txt"; ASSERT(Is(C.Send(c, request, answer), 200, "")); ASSERT(M.Find(answer.headers, "Content-Length", value)); ASSERT(value = "16000000"); request.method := "PUT"; request.url := base + "/dav/new.txt"; ASSERT(Text.Repeat("tide\n", 400000, text)); request.body := Text.Encode(text); ASSERT(C.Send(c, request, answer) = C.Ok); ASSERT(answer.code = 201);
+  copy := request.body; request.body := BYTES(""::bytes); ASSERT(C.Get(c, base + "/dav/new.txt", answer) = C.Ok); ASSERT(answer.body = copy); request.method := "DELETE"; ASSERT(Is(C.Send(c, request, answer), 204, "")); ASSERT(C.Get(c, base + "/dav/new.txt", answer) = C.Ok); ASSERT(answer.code = 404); ASSERT(C.Post(c, base + "/a.txt", "text/plain", BYTES("x"::bytes), answer) = C.Ok);
+  (* Redirects. The password is for 127.0.0.1 and not for localhost. *)
+  ASSERT(Is(C.Get(c, base + "/dir", answer), 200, "index\n")); ASSERT((answer.redirects = 1) & (answer.url = base + "/dir/")); ASSERT(C.Get(c, base + "/raw", answer) = C.Ok); ASSERT(Is(C.Ok, 200, "raw\n")); ASSERT(C.Get(c, base + "/circle", answer) = C.TooManyRedirects);
+  request.method := "GET"; request.url := base + "/closed/a.txt"; ASSERT(M.Add(request.headers, "Authorization", "Basic dGlkZTpwYXNzd29yZA==") = M.Ok); ASSERT(Is(C.Send(c, request, answer), 200, "closed\n")); request.url := base + "/go"; ASSERT(C.Send(c, request, answer) = C.Ok); ASSERT((answer.code = 401) & (answer.redirects = 1))
+END Check;
+
+(* httpd closes the connection after a second. A POST must not meet the end of it. *)
+PROCEDURE Rest;
+VAR i: INTEGER; events: P.Child; args: ARRAY 1 OF STRING; outcome: P.Outcome;
+BEGIN
+  FOR i := 1 TO 2 DO
+    ASSERT(Is(C.Get(c, base + "/a.txt", answer), 200, "one\n")); args[0] := "2"; ASSERT(P.Start(events, "/bin/sleep", args, 1) = P.Ok); ASSERT(P.Wait(events, 10000, outcome) = P.Ok);
+    ASSERT(C.Post(c, base + "/a.txt", "text/plain", BYTES("x"::bytes), answer) = C.Ok); ASSERT(~answer.sentTwice)
+  END
+END Rest;
+
+PROCEDURE Control(what: STRING);
+VAR child: P.Child; outcome: P.Outcome; args: ARRAY 4 OF STRING;
+BEGIN args[0] := "-f"; args[1] := work + "/httpd.conf"; args[2] := "-k"; args[3] := what; ASSERT(P.Start(child, Word(1), args, 4) = P.Ok); ASSERT(P.Wait(child, 10000, outcome) = P.Ok); ASSERT(P.Succeeded(outcome))
+END Control;
+
+PROCEDURE main(): INTEGER;
+VAR options: C.Options;
+BEGIN
+  ASSERT(Process.ArgumentCount() = 3); work := Word(0); Folder(""); Folder("/www"); Folder("/www/dir"); Folder("/www/dav"); Folder("/www/closed");
+  Put("/www/a.txt", "one\n"); Put("/www/empty.txt", ""); Put("/www/a b.txt", "blank\n"); Put("/www/caf\u{E9} [1].txt", "raw\n"); Put("/www/dir/index.html", "index\n"); Put("/www/closed/a.txt", "closed\n"); Put("/www/part.shtml", "<<!--#include virtual=\"/big.txt\" -->>\n");
+  Put("/users", "tide:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n");
+  port := FreePort(); base := "http://127.0.0.1:" + Text.FromInt(port); Put("/httpd.conf", Settings(Word(2)));
+  (* It puts itself into a group of its own. In this one it would end us together with itself. *)
+  Control("start"); C.Defaults(options); options.maxBody := 20000000; ASSERT(C.Open(c, options) = C.Ok); Await; Check; Rest; C.Close(c); Control("stop"); ASSERT(Console.PrintLine("Apache and HTTP.Client agree") = IO.Ok)
+RETURN 0
+END main;
+END Main.

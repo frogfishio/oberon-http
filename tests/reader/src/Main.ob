@@ -1,0 +1,192 @@
+MODULE Main;
+(* Random requests and answers, right and wrong ones, cut into random pieces: the two protocol modules must take what
+   the second reader takes, with the same meaning and the same end, and refuse the rest. *)
+IMPORT Reader, C := HTTP.ClientProtocol, S := HTTP.ServerProtocol, M := HTTP.Message, Bytes, Text;
+
+CONST Rounds = 40000;
+
+VAR
+  seed: INTEGER;
+  data: ARRAY 20000 OF BYTE; size: INTEGER;
+  good, bad, short: INTEGER;      (* what the second reader said *)
+
+(* ---- Chance ---- *)
+
+(* 0 to n - 1. *)
+PROCEDURE Any(n: INTEGER): INTEGER;
+BEGIN seed := (seed * 1103515245 + 12345) MOD 2147483648
+RETURN seed DIV 65536 MOD n
+END Any;
+
+(* One of the words, which have "|" between them. The first is taken most of the time. *)
+PROCEDURE Pick(words: STRING): STRING;
+VAR scan: Text.Scanner; word: STRING; i: INTEGER;
+BEGIN
+  ASSERT(Text.Fields(words, "|", scan)); ASSERT(Text.NextField(scan, word));
+  IF Any(6) = 0 THEN FOR i := Any(Text.Count(words, "|") + 1) TO 1 BY -1 DO ASSERT(Text.NextField(scan, word)) END END
+RETURN word
+END Pick;
+
+(* Mostly the right line end. *)
+PROCEDURE End(): STRING;
+VAR text: STRING;
+BEGIN text := "\r\n"; IF Any(150) = 0 THEN text := Pick("\n|\r|\r\r\n|\r\n |\n\r|") END
+RETURN text
+END End;
+
+PROCEDURE Seldom(n: INTEGER; words: STRING): STRING;
+VAR text: STRING;
+BEGIN IF Any(n) = 0 THEN text := Pick(words) END
+RETURN text
+END Seldom;
+
+(* ---- Messages ---- *)
+
+PROCEDURE Chunks(): STRING;
+VAR text: STRING; i: INTEGER;
+BEGIN
+  FOR i := Any(4) TO 1 BY -1 DO text := text + Pick("5|05|5|5;a=b|5;a|5 ; a = \"x;\\\"y\"|5;a=\"|5 |5 ;|5;;|0x5|-5|4|6||5;a=b c") + End() + "ab\r\nc" + End() END;
+  text := text + Pick("0|0|00|0;x=1|") + End();
+  FOR i := Any(3) - 1 TO 1 BY -1 DO text := text + Pick("X-Sum: 1|x:|Content-Length: 5|Transfer-Encoding: chunked|Host: a| X: 1|X : 1|Expect: x|X") + End() END
+RETURN text + End()
+END Chunks;
+
+(* The fields that say where the body ends, and a body that fits, or not. *)
+PROCEDURE Framing(VAR body: STRING): STRING;
+VAR text: STRING;
+BEGIN
+  body := "";
+  CASE Any(8) OF
+    0, 1, 2: text := Pick("Content-Length|content-length|CONTENT-LENGTH|Content-Length ") + ":" + Pick(" 5| 5|5| 05|\t5 | +5| -5| 5,5| 5, 5| 5 5| 0x5|| 4| 99999999999999999999| 0") + End(); body := "a\r\nbc"
+  | 3, 4, 5: text := Pick("Transfer-Encoding|transfer-encoding|Transfer-encoding|Transfer_Encoding") + ":" + Pick(" chunked| chunked| Chunked|chunked\t| chunked, chunked| gzip, chunked| identity| xchunked| chunked;q=1| \"chunked\"|") + End(); body := Chunks()
+  | 6: text := ""
+  | 7: text := ""; body := Seldom(3, "GET / HTTP/1.1\r\n|x") END
+RETURN text
+END Framing;
+
+PROCEDURE Fields(isAnswer: BOOLEAN; VAR body: STRING): STRING;
+VAR text, more: STRING; i: INTEGER;
+BEGIN
+  IF ~isAnswer OR (Any(20) = 0) THEN text := Pick("Host: a.example|host:localhost:8080|Host: [::1]:80|Host: 127.0.0.1|Host: a.example.|Host: my_service:8080|Host: _a._b_|Host: a b|Host: a/b|Host: 1.2.3|Host: -a|Host: a:|Host: a:99999|Host: [::1|Host: u@a|Host:|X: 1") + End(); IF Any(40) = 0 THEN text := text + text END END;
+  FOR i := Any(4) TO 1 BY -1 DO text := text + Pick("Accept: */*|X-Tide: a: b, \"c\"|x:|X:\t1 \t|X : 1| X: 1|: 1|X|X: \u{E9}|X\u{E9}: 1|Expect: 100-continue|Upgrade-Insecure-Requests: 1|TE: trailers") + End() END;
+  IF Any(5) = 0 THEN text := text + "Connection:" + Pick(" close| Upgrade, HTTP2-Settings| Close|keep-alive| keep-alive, close| close, Transfer-Encoding| host|| a,,b| a b| close,") + End() END;
+  IF Any(10) = 0 THEN text := text + Pick("Upgrade: websocket|Upgrade: h2c|upgrade:") + End() END;
+  text := text + Framing(body);
+  (* The way of smugglers: two fields that say something else. *)
+  IF Any(12) = 0 THEN text := text + Framing(more); IF Any(2) = 0 THEN body := more END END;
+  FOR i := Any(3) TO 1 BY -1 DO text := text + Pick("Accept: x|X-After: 1") + End() END
+RETURN text + End()
+END Fields;
+
+PROCEDURE NewRequest(): STRING;
+VAR head, body: STRING;
+BEGIN
+  head := Seldom(30, "\r\n|\r\n\r\n| ") + Pick("GET|POST|GET|PUT|HEAD|OPTIONS|get|G(T||CONNECT|M-SEARCH") + Seldom(80, " |\t") + " " + Pick("/|/a%20b?x=1|/tide/north?day=1&place=a+b|/a//b/|*|a|/a b|/%zz|/a\"b|http://a.example/x?y=1|HTTPS://[::1]:8080|http://a?x/y|http://a/|http://u@a/|http:///x|http:/a|ftp://a/|http://a:/|http://a//b|//a|/a#b|/?f[n]={x}^`a[0]\\b|/a[1]^2|/a{b|/a\\b|/?a\"b|/?a<b") + " " + Seldom(80, " ") + Pick("HTTP/1.1|HTTP/1.1|HTTP/1.1|HTTP/1.1|HTTP/1.0|HTTP/2.0|http/1.1|HTTP/1.1 |HTTP/11|") + End();
+  head := head + Fields(FALSE, body)
+RETURN head + body
+END NewRequest;
+
+PROCEDURE NewAnswer(): STRING;
+VAR head, body: STRING;
+BEGIN
+  WHILE Any(6) = 0 DO head := head + "HTTP/1.1 " + Pick("100 Continue|103 Early Hints|102|101 Switching Protocols") + "\r\n" + Seldom(3, "X: 1\r\n|Content-Length: 0\r\n") + "\r\n" END;
+  head := head + Pick("HTTP/1.1|HTTP/1.1|HTTP/1.0|HTTP/2|http/1.1|HTTP/1.2") + " " + Pick("200 OK|404 Not Found|204 No Content|304 Not Modified|200|200 |200OK|20|600 x|099 x|2x0 x|500 \u{E9}|302 a\tb") + End();
+  head := head + Fields(TRUE, body)
+RETURN head + body
+END NewAnswer;
+
+(* The bytes of text, one for each character, sometimes with one of them changed, lost or doubled. *)
+PROCEDURE Load(text: STRING);
+VAR i, at, way: INTEGER;
+BEGIN
+  size := 0; at := -1; IF Any(5) = 0 THEN at := Any(LEN(text) + 1) END; way := Any(3);
+  FOR i := 0 TO LEN(text) - 1 DO
+    data[size] := ORD(text[i]) MOD 256;
+    IF i # at THEN INC(size) ELSIF way = 0 THEN data[size] := Any(256); INC(size) ELSIF way = 1 THEN data[size + 1] := data[size]; INC(size, 2) END
+  END;
+  IF Any(15) = 0 THEN size := Any(size + 1) END
+END Load;
+
+PROCEDURE Loaded(): STRING;
+VAR text: STRING; i: INTEGER;
+BEGIN FOR i := 0 TO size - 1 DO text := text + STR(CHR(data[i])) END
+RETURN text
+END Loaded;
+
+(* The next piece, seldom a big one. *)
+PROCEDURE Piece(at: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN n := 1 + Any(4); IF Any(4) = 0 THEN n := 1 + Any(200) END; IF n > size - at THEN n := size - at END
+RETURN n
+END Piece;
+
+(* ---- Comparing ---- *)
+
+(* The library gives UTF-8 as text where it can, so compare only what is ASCII. *)
+PROCEDURE SameText(a, b: STRING): BOOLEAN;
+VAR i: INTEGER; plain: BOOLEAN;
+BEGIN plain := TRUE; FOR i := 0 TO LEN(b) - 1 DO plain := plain & (ORD(b[i]) < 128) END
+RETURN ~plain OR (a = b)
+END SameText;
+
+PROCEDURE SameHeaders(h: M.Headers; m: Reader.Message): BOOLEAN;
+VAR i: INTEGER; name, value: STRING; same: BOOLEAN;
+BEGIN same := M.Count(h) = m.count; FOR i := 0 TO m.count - 1 DO same := same & M.Get(h, i, name, value) & (name = m.names[i]) & SameText(value, m.values[i]) END
+RETURN same
+END SameHeaders;
+
+PROCEDURE Count(verdict: INTEGER);
+BEGIN IF verdict = Reader.Whole THEN INC(good) ELSIF verdict = Reader.Bad THEN INC(bad) ELSE INC(short) END
+END Count;
+
+PROCEDURE OneRequest;
+VAR s: S.Session; setup: S.Setup; r: M.Request; m: Reader.Message; verdict, at, n, used, i: INTEGER; part: Bytes.Range; body: STRING; none: M.Headers; nothing: BYTES; isHeld: BOOLEAN; expect: STRING;
+BEGIN
+  Load(NewRequest() + Seldom(3, "GET /next HTTP/1.1\r\n|\r\n|x")); verdict := Reader.Request(Loaded(), m); Count(verdict);
+  setup.maxBody := 1000; ASSERT(S.Open(s, setup) = S.Ok);
+  WHILE (at < size) & ~isHeld DO
+    n := Piece(at); S.Feed(s, data, at, n, used, part); ASSERT((used <= n) & (part.start >= at) & (part.start + part.count <= at + used));
+    FOR i := part.start TO part.start + part.count - 1 DO body := body + STR(CHR(data[i])) END;
+    INC(at, used); isHeld := used = 0
+  END;
+  IF (S.Step(s) = S.Sending) & (S.RefusedWith(s) = 0) THEN S.Sent(s, 25) END;    (* 100 Continue *)
+  IF verdict = Reader.Whole THEN
+    IF S.RefusedWith(s) = 417 THEN ASSERT(S.GetRequest(s, r) = S.InvalidState)
+    ELSE
+      ASSERT(S.Step(s) = S.Ready); ASSERT(at = m.used); ASSERT(S.GetRequest(s, r) = S.Ok);
+      ASSERT(r.method = m.method); ASSERT(r.target = m.target); ASSERT(r.host = m.host); ASSERT(body = m.body); ASSERT(SameHeaders(r.headers, m));
+      IF M.Find(r.headers, "Expect", expect) THEN ASSERT(Text.EqualFoldASCII(expect, "100-continue")) END;
+      ASSERT(S.Reply(s, 200, none, nothing) = S.Ok); ASSERT(S.Step(s) = S.Sending);
+      WHILE S.Step(s) = S.Sending DO S.Sent(s, 1) END; ASSERT((S.Step(s) = S.Over) = m.close)
+    END
+  ELSE ASSERT(S.Step(s) # S.Ready); IF verdict = Reader.Bad THEN ASSERT((S.RefusedWith(s) >= 400) & (S.Step(s) = S.Sending)) END END
+END OneRequest;
+
+PROCEDURE OneAnswer;
+VAR s: C.Session; ask: C.Request; r: M.Answer; m: Reader.Message; verdict, at, n, used, i, end: INTEGER; part: Bytes.Range; body: STRING; toHead: BOOLEAN;
+BEGIN
+  Load(NewAnswer()); toHead := Any(6) = 0; verdict := Reader.Answer(Loaded(), toHead, m); Count(verdict);
+  C.Open(s); ask.method := "GET"; IF toHead THEN ask.method := "HEAD" END; ask.host := "a.example"; ask.target := "/"; ask.maxBody := 1000; ASSERT(C.Ask(s, ask) = C.Ok); WHILE C.Step(s) = C.Sending DO C.Sent(s, 1) END;
+  end := -1;
+  WHILE (at < size) & (end < 0) DO
+    n := Piece(at); C.Feed(s, data, at, n, used, part); ASSERT((used > 0) & (used <= n) & (part.start >= at) & (part.start + part.count <= at + used));
+    FOR i := part.start TO part.start + part.count - 1 DO body := body + STR(CHR(data[i])) END; INC(at, used);
+    IF ~C.IsAsking(s) THEN end := at END
+  END;
+  C.Ended(s); ASSERT((C.Step(s) = C.Over) & ~C.IsAsking(s) & ~C.MayRepeat(s));
+  IF verdict = Reader.Whole THEN
+    ASSERT(C.Status(s) = C.Ok); ASSERT(C.GetAnswer(s, r) = C.Ok); ASSERT(r.code = m.code); ASSERT(SameHeaders(r.headers, m)); ASSERT(body = m.body); ASSERT(r.mayBeCut = m.toTheEnd);
+    IF ~m.close THEN ASSERT(end = m.used) END
+  ELSE ASSERT(C.Status(s) # C.Ok); IF verdict = Reader.Bad THEN ASSERT((C.Status(s) = C.Corrupt) OR (C.Status(s) = C.Unsupported) OR (C.Status(s) = C.TooLarge)) END END
+END OneAnswer;
+
+PROCEDURE main(): INTEGER;
+VAR i: INTEGER;
+BEGIN
+  seed := 20261227;
+  FOR i := 1 TO Rounds DO OneRequest END; ASSERT((good > Rounds DIV 5) & (bad > Rounds DIV 10) & (short > Rounds DIV 50));
+  good := 0; bad := 0; short := 0;
+  FOR i := 1 TO Rounds DO OneAnswer END; ASSERT((good > Rounds DIV 5) & (bad > Rounds DIV 10) & (short > Rounds DIV 50))
+RETURN 0
+END main;
+END Main.

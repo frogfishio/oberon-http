@@ -1,0 +1,96 @@
+MODULE HTTP;
+IMPORT Syntax := HTTP.Internal.Syntax, Bytes;
+
+(** The range of the method, such as GET, in the parser. FALSE if no head is complete, and then part is unchanged. Copy gets
+    the bytes. *)
+PROCEDURE Method*(p: Parser; VAR part: Bytes.Range): BOOLEAN;
+BEGIN
+  IF p.ready THEN part := p.method END;
+  RETURN p.ready
+END Method;
+
+(** The range of the target as it was sent, such as /a%20b?c=1. It is checked but not decoded: HTTP.Message.FromParser gives a
+    decoded path. FALSE if no head is complete. *)
+PROCEDURE Target*(p: Parser; VAR part: Bytes.Range): BOOLEAN;
+BEGIN
+  IF p.ready THEN part := p.target END;
+  RETURN p.ready
+END Target;
+
+(** The range of the host and the port in a target of the absolute form, http://a.example:8080/x, as proxies send it. Then the
+    Host field does not count. FALSE for a target that starts with a slash, and for *. *)
+PROCEDURE Authority*(p: Parser; VAR part: Bytes.Range): BOOLEAN;
+BEGIN
+  IF p.ready & (p.authority.count > 0) THEN part := p.authority END;
+  RETURN p.ready & (p.authority.count > 0)
+END Authority;
+
+(** How many fields the head has, 0 before it is complete. *)
+PROCEDURE HeaderCount*(p: Parser): INTEGER;
+VAR count: INTEGER;
+BEGIN
+  IF p.ready THEN count := p.fieldCount ELSE count := 0 END;
+  RETURN count
+END HeaderCount;
+
+(** The ranges of the name and the value of a field, from index 0 on in the order they came. A name may occur more than once.
+    FALSE if there is no such field. *)
+PROCEDURE HeaderAt*(p: Parser; index: INTEGER; VAR name, value: Bytes.Range): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := p.ready & (index >= 0) & (index < p.fieldCount);
+  IF ok THEN Locate(p, p.head, index, name, value) END;
+  RETURN ok
+END HeaderAt;
+
+(** The range of the value of a field with this name, in capitals or not. The name is in name[0] to name[count - 1].
+    occurrence 0 is the first field of that name, 1 the second. FALSE if there is none. HTTP.Text.Header takes a STRING. *)
+PROCEDURE Header*(p: Parser; name: ARRAY OF BYTE; count, occurrence: INTEGER; VAR value: Bytes.Range): BOOLEAN;
+VAR i, j: INTEGER; part, content: Bytes.Range; found: BOOLEAN;
+BEGIN
+  i := 0; found := FALSE;
+  WHILE p.ready & (count > 0) & (count <= LEN(name)) & (occurrence >= 0) & (i < p.fieldCount) & ~found DO
+    Locate(p, p.head, i, part, content);
+    IF part.count = count THEN
+      j := 0;
+      WHILE (j < part.count) & (Syntax.Lower(p.head[part.start + j]) = Syntax.Lower(name[j])) DO INC(j) END;
+      IF j = part.count THEN
+        IF occurrence = 0 THEN value := content; found := TRUE
+        ELSE DEC(occurrence)
+        END
+      END
+    END;
+    INC(i)
+  END;
+  RETURN found
+END Header;
+
+(** Copy the bytes of a range that this parser gave to dst, from dst[start] on. FALSE if they do not fit or if no head is
+    complete, and then dst is unchanged. *)
+PROCEDURE Copy*(p: Parser; part: Bytes.Range; VAR dst: ARRAY OF BYTE; start: INTEGER): BOOLEAN;
+BEGIN
+  RETURN p.ready & Bytes.ValidRange(p.used, part.start, part.count)
+         & Bytes.Copy(p.head, part.start, part.count, dst, start)
+END Copy;
+
+(** The length of the body as the head announces it, -1 if it announces none. *)
+PROCEDURE ContentLength*(p: Parser): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF p.ready & p.hasLength THEN n := p.length ELSE n := -1 END;
+  RETURN n
+END ContentLength;
+
+(** Whether the body comes in chunks. Feed takes them apart: the ranges it gives are the content. *)
+PROCEDURE Chunked*(p: Parser): BOOLEAN;
+BEGIN RETURN p.ready & p.chunked END Chunked;
+
+(** Whether the client wants to send another request over this connection. A client of HTTP/1.0 has to ask for that. *)
+PROCEDURE KeepAlive*(p: Parser): BOOLEAN;
+BEGIN RETURN p.ready & ~p.close & (p.keep OR ~p.isOld) END KeepAlive;
+
+(** Whether the request is HTTP/1.0: it may have no Host, and its client knows no chunks and no 100 Continue. Use StartOpen
+    for a body of unknown length, and AddKeepAlive if the connection stays. *)
+PROCEDURE IsOld*(p: Parser): BOOLEAN;
+BEGIN RETURN p.ready & p.isOld END IsOld;
+END HTTP.

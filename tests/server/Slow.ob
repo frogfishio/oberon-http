@@ -1,0 +1,167 @@
+MODULE Main;
+(* HTTP.Server against clients who read slowly or not at all, with the stand-in for Net.TCP in tests/server/stdlib: with sockets alone the system
+   would hold tens of megabytes for each of them. *)
+IMPORT V := HTTP.Server, M := HTTP.Message, Kit, TCP := Net.TCP, Text;
+
+CONST Needed = TCP.StandIn;   (* no StandIn? This test needs the module Net.TCP from tests/server/stdlib, see README, Running the tests *)
+      Fine = Kit.Fine; Pieces = "Transfer-Encoding: chunked\r\n";
+
+VAR host: STRING; s: V.Server; none: M.Headers;
+
+PROCEDURE Open(o: V.Options);
+BEGIN Kit.Open(o); s := Kit.s; host := "Host: localhost:" + Kit.PortText() + "\r\n"
+END Open;
+
+PROCEDURE Get(path: STRING): STRING;
+RETURN "GET " + path + " HTTP/1.1\r\n" + host + "\r\n"
+END Get;
+
+(* 2 MiB: eight times what the stand-in keeps for a connection. *)
+PROCEDURE Plenty(): BYTES;
+RETURN Kit.Encode(Kit.Many("a", 2097152))
+END Plenty;
+
+PROCEDURE Ask(i: INTEGER; line: STRING);
+BEGIN Kit.Say(i, line + "\r\n" + host + "\r\n"); ASSERT(Kit.Await() = Kit.Before(line, " HTTP/") + " ")
+END Ask;
+
+PROCEDURE Start(code, length: INTEGER): INTEGER;
+RETURN V.Start(s, Kit.request, code, length, none)
+END Start;
+
+PROCEDURE Write(text: STRING): INTEGER;
+RETURN V.WriteAndWait(s, Kit.request, Kit.Encode(text))
+END Write;
+
+PROCEDURE End(): INTEGER;
+RETURN V.End(s, Kit.request)
+END End;
+
+(* It takes nothing: others are served while Write waits, and their requests come with the next Next. *)
+PROCEDURE Still;
+VAR r: V.Request; long: BYTES; due: INTEGER;
+BEGIN
+  long := Kit.Encode(Kit.Many("a", 500000));
+  Kit.Dial(0); Kit.Dial(1); Ask(0, "GET /a HTTP/1.1"); ASSERT(Start(200, V.Unknown) = V.Ok); r := Kit.request; Kit.Say(1, "GET /other HTTP/1.1\r\n" + host + "\r\n"); Kit.Begin; due := V.Ok; WHILE (due = V.Ok) & (Kit.Took() < 60000) DO due := V.WriteAndWait(s, r, long) END; ASSERT(due = V.Lost); ASSERT(Kit.Took() >= 300); ASSERT(Kit.Await() = "GET /other "); Kit.Reply("here"); ASSERT(Kit.Hears(1, Fine + "Content-Length: 4\r\n\r\nhere")); Kit.Hang(0); Kit.Hang(1)
+END Still;
+
+(* One more Write to each of these four that has room. Gives the first of them, or -1 if there is none for so long. Any of them may have room now and then:
+   the system may take a little more even if nobody reads. *)
+PROCEDURE Again(r: ARRAY OF V.Request; VAR at: ARRAY OF INTEGER; VAR waits: ARRAY OF BOOLEAN; data: BYTES; ms: INTEGER): INTEGER;
+VAR other: V.Request; told: ARRAY 4 OF BOOLEAN; i, first, status: INTEGER;
+BEGIN
+  status := V.Next(s, ms, other); first := -1;
+  WHILE status # V.TimedOut DO
+    ASSERT(status = V.HasRoom); i := 0; WHILE V.Id(r[i]) # V.Id(other) DO INC(i) END;
+    ASSERT(waits[i]);  (* once for each answer that was not whole *)
+    ASSERT(other.path = "/" + Text.FromInt(i)); waits[i] := FALSE; told[i] := TRUE; status := V.Next(s, 0, other)
+  END;
+  FOR i := 3 TO 0 BY -1 DO
+    IF told[i] THEN first := i; status := V.Write(s, r[i], data, at[i]); ASSERT((status = V.Ok) OR (status = V.Lost)); IF status = V.Lost THEN at[i] := -1 END; waits[i] := (status = V.Ok) & (at[i] < LEN(data)) END
+  END
+RETURN first
+END Again;
+
+(* Whether the program hears that this one is gone when it goes on with the count bytes that are missing of a piece. It waits for the system to say so,
+   and for writeMillis at most. *)
+PROCEDURE IsGone(r: V.Request; count: INTEGER): BOOLEAN;
+RETURN V.WriteAndWait(s, r, Kit.Encode(Kit.Many("a", count))) = V.Lost
+END IsGone;
+
+(* Answers in pieces to four who read nothing, and Write waits for none of them. *)
+PROCEDURE Pieces4;
+VAR r: ARRAY 4 OF V.Request; at: ARRAY 4 OF INTEGER; waits: ARRAY 4 OF BOOLEAN; other: V.Request; data: BYTES; i, status, turns: INTEGER;
+BEGIN
+  data := Plenty();
+  FOR i := 0 TO 3 DO Kit.Dial(i); Ask(i, "GET /" + Text.FromInt(i) + " HTTP/1.1"); ASSERT(Start(200, 2 * LEN(data)) = V.Ok); r[i] := Kit.request END;
+  ASSERT((V.Id(r[0]) # V.Id(r[1])) & (V.Id(r[0]) # 0)); at[0] := -1; ASSERT(V.Write(s, r[0], data, at[0]) = V.InvalidRange); at[0] := LEN(data) + 1; ASSERT(V.Write(s, r[0], data, at[0]) = V.InvalidRange); at[0] := LEN(data) - 5; ASSERT(V.Write(s, r[0], data, at[0]) = V.Ok); ASSERT(at[0] = LEN(data));
+  ASSERT(V.Next(s, 20, other) = V.TimedOut);  (* all was taken: no HasRoom *)
+  at[0] := 0; Kit.Begin; FOR i := 0 TO 3 DO ASSERT(V.Write(s, r[i], data, at[i]) = V.Ok); ASSERT((at[i] > 0) & (at[i] <= 131072)); waits[i] := TRUE END;  (* a turn for each *)
+  REPEAT turns := Again(r, at, waits, data, 50) UNTIL (turns < 0) OR (Kit.Took() > 20000); ASSERT(turns < 0);  (* full *)
+  Kit.Begin; FOR i := 0 TO 3 DO ASSERT((V.Write(s, r[i], data, at[i]) = V.Ok) & (at[i] < LEN(data))) END; ASSERT(Kit.Took() < 10000);  (* no waiting: that would be writeMillis, 30 s *)
+  Kit.Dial(4); Kit.Say(4, "GET /other HTTP/1.1\r\n" + host + "\r\n"); Kit.Begin; REPEAT status := V.Next(s, 50, other) UNTIL (status = V.Ok) OR (Kit.Took() > 5000); ASSERT(other.path = "/other"); Kit.ReplyTo(other, "here");  (* others go on *)
+  (* The first reads now, and all that was not taken goes. *)
+  turns := 0; FOR i := 0 TO 3 DO waits[i] := TRUE END; Kit.Begin;
+  WHILE (at[0] < LEN(data)) & (Kit.Took() < 20000) DO Kit.Listen(0, 65536); IF Kit.Taken(0) # "" THEN END; IF Again(r, at, waits, data, 0) = 0 THEN INC(turns) END END;
+  ASSERT(at[0] = LEN(data)); ASSERT(turns > 1); ASSERT(V.End(s, r[0]) = V.InvalidRange);
+  (* Whoever is gone is told of too, or the program would keep the rest of the answer for ever. *)
+  Kit.Hang(1); Kit.Begin; REPEAT i := Again(r, at, waits, data, 100) UNTIL (at[1] = -1) OR (Kit.Took() > 5000); ASSERT(at[1] = -1); REPEAT UNTIL Again(r, at, waits, data, 50) < 0;  (* gone *)
+  (* Two are gone at once. If the program finds out about the second by itself, there is nothing more to tell. The pause is there so that the server
+     hears of both in one turn and has the second one still to tell. Nothing here can wait for that. If the system is slower, the test passes all
+     the same: the second is then lost while the program writes. *)
+  Kit.Hang(2); Kit.Hang(3); Kit.Sleep(100); ASSERT(V.Next(s, 5000, other) = V.HasRoom); i := 2; IF V.Id(other) # V.Id(r[2]) THEN i := 3 END;
+  ASSERT(V.Id(other) = V.Id(r[i])); ASSERT(IsGone(r[i], LEN(data) - at[i])); ASSERT(IsGone(r[5 - i], LEN(data) - at[5 - i])); waits[2] := FALSE; waits[3] := FALSE; REPEAT UNTIL Again(r, at, waits, data, 50) < 0  (* told twice *)
+END Pieces4;
+
+(* Nobody may take a part for the whole. A piece that Write took in part, and then End; something else than its rest; and a program that gives up. *)
+PROCEDURE Cut;
+VAR r, other: V.Request; data: BYTES; i, at, status: INTEGER; got: STRING;
+BEGIN
+  data := Plenty();
+  FOR i := 0 TO 1 DO
+    Kit.Dial(0); Ask(0, "GET /a HTTP/1.1"); IF i = 0 THEN status := Start(200, V.Unknown) ELSE status := Start(200, LEN(data)) END; ASSERT(status = V.Ok);
+    at := 0; ASSERT((V.Write(s, Kit.request, data, at) = V.Ok) & (at < LEN(data)));
+    ASSERT((Write("more") = V.InvalidState) & (Write("") = V.InvalidState));  (* not the rest *)
+    ASSERT(End() = V.Unfinished);  (* a part *)
+    ASSERT(V.Next(s, 20, other) = V.TimedOut);  (* over *)
+    ASSERT((End() # V.Ok) & (V.Abort(s, Kit.request) # V.Ok)); ASSERT(Kit.Ends(0)); got := Kit.Taken(0); ASSERT((LEN(got) > 1000) & (LEN(got) < LEN(data)) & (Text.Find(got, "\r\n0\r\n\r\n") < 0)); Kit.Hang(0)  (* not whole *)
+  END;
+  (* All that Write took is no reason to believe that this is the end. *)
+  Kit.Dial(0); Ask(0, "GET /a HTTP/1.1"); ASSERT(V.Abort(s, Kit.request) = V.InvalidState); ASSERT(Start(200, V.Unknown) = V.Ok); ASSERT(Write("half") = V.Ok); ASSERT(V.Abort(s, Kit.request) = V.Ok);
+  ASSERT(Kit.Ends(0)); ASSERT(Kit.Taken(0) = Fine + Pieces + "\r\n4\r\nhalf\r\n"); Kit.Hang(0);  (* given up *)
+  (* Whoever ends an answer whose client is gone hears no more of it. *)
+  FOR i := 0 TO 1 DO
+    Kit.Dial(0); Kit.Dial(1); Ask(0, "GET /a HTTP/1.1"); ASSERT(Start(200, V.Unknown) = V.Ok); r := Kit.request; at := 0; ASSERT(V.Write(s, r, data, at) = V.Ok); REPEAT status := V.Next(s, 50, other); IF status = V.HasRoom THEN ASSERT(V.Write(s, r, data, at) = V.Ok) END UNTIL status = V.TimedOut;
+    Ask(1, "GET /b HTTP/1.1"); ASSERT(Start(200, V.Unknown) = V.Ok); Kit.Hang(0); Kit.Sleep(50); ASSERT(V.WriteAndWait(s, Kit.request, data) = V.Lost); Kit.Hang(1);
+    IF i = 0 THEN status := V.End(s, r) ELSE status := V.Abort(s, r) END; ASSERT(V.Next(s, 50, other) = V.TimedOut)  (* forgotten *)
+  END
+END Cut;
+
+(* Who reads nothing ends after writeMillis with his own connection, and the program hears of it. *)
+PROCEDURE Unread;
+VAR r: V.Request; data: BYTES; at, status: INTEGER;
+BEGIN
+  data := Plenty(); Kit.Dial(0); Ask(0, "GET /a HTTP/1.1"); ASSERT(Start(200, V.Unknown) = V.Ok); Kit.Begin; r := Kit.request; status := V.Ok; WHILE (status = V.Ok) & (Kit.Took() < 5000) DO status := V.Write(s, r, data, at); IF status = V.Ok THEN ASSERT(V.Next(s, 5000, r) = V.HasRoom) END END;
+  ASSERT((status = V.Lost) & (Kit.Took() >= 300) & (Kit.Took() < 5000)); Kit.Rest(20); Kit.Hang(0)
+END Unread;
+
+(* A client that takes its answer slowly, for longer than writeMillis, and then nothing more of it. Then it has twice writeMillis at most, because something
+   has moved in the first. *)
+PROCEDURE Stalled;
+VAR o: V.Options; data: BYTES; i: INTEGER;
+BEGIN
+  V.Defaults(o); o.writeMillis := 1000; Open(o); data := Plenty();
+  Kit.Dial(0); Kit.Say(0, Get("/")); ASSERT(Kit.Await() = "GET / "); ASSERT(V.Reply(s, Kit.request, 200, "", data) = V.Ok); Kit.Begin;
+  FOR i := 1 TO 15 DO Kit.Rest(100); Kit.Listen(0, 65536) END; ASSERT(~Kit.HasEnded(0)); Kit.Rest(3000);
+  ASSERT(Kit.Ends(0)); ASSERT(LEN(Kit.Taken(0)) < LEN(data)); Kit.Close
+END Stalled;
+
+(* A client that takes a little now and then never stands still. If that is less than leastRate it goes all the same, also if
+   it was quick at first: what the system has taken at the start does not help it for long. *)
+PROCEDURE Trickle;
+VAR o: V.Options; data: BYTES;
+BEGIN
+  V.Defaults(o); o.writeMillis := 300; o.leastRate := 100000000; Open(o); data := Plenty();
+  Kit.Dial(0); Kit.Say(0, Get("/")); ASSERT(Kit.Await() = "GET / "); ASSERT(V.Reply(s, Kit.request, 200, "", data) = V.Ok);
+  Kit.Begin; WHILE ~Kit.HasEnded(0) & (Kit.Took() < 5000) DO Kit.Rest(20); Kit.Listen(0, 20000) END; Kit.Rest(100); ASSERT(Kit.Ends(0)); ASSERT(LEN(Kit.Taken(0)) < LEN(data));
+  (* In pieces, to one that takes nothing. *)
+  Kit.Dial(0); Kit.Say(0, Get("/")); ASSERT(Kit.Await() = "GET / "); ASSERT(V.Start(s, Kit.request, 200, LEN(data), none) = V.Ok); Kit.Begin; ASSERT(V.WriteAndWait(s, Kit.request, data) = V.Lost); ASSERT(Kit.Took() < 5000); Kit.Close
+END Trickle;
+
+(* An answer that is not gone in time when the server closes. *)
+PROCEDURE Ending;
+VAR o: V.Options;
+BEGIN
+  V.Defaults(o); Open(o); Kit.Dial(0); Kit.Say(0, Get("/")); ASSERT(Kit.Await() = "GET / "); ASSERT(V.Reply(s, Kit.request, 200, "", Plenty()) = V.Ok); Kit.Begin; ASSERT(V.Close(s, 200) = V.TimedOut); ASSERT((Kit.Took() >= 200) & (Kit.Took() < 5000)); Kit.Hang(0)
+END Ending;
+
+PROCEDURE main(): INTEGER;
+VAR o: V.Options;
+BEGIN
+  V.Defaults(o); o.writeMillis := 500; Open(o); Still; Unread; Kit.Close;
+  V.Defaults(o); Open(o); Pieces4; Kit.Close;  (* before Cut, which takes for granted that Write does not wait *)
+  V.Defaults(o); o.writeMillis := 500; Open(o); Cut; Kit.Close;
+  Stalled; Trickle; Ending
+RETURN 0
+END main;
+END Main.

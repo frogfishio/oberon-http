@@ -1,0 +1,865 @@
+(* Answer HTTP requests. One loop serves many connections: Next moves all of them on and gives the next whole request.
+   While your program works on one, all others wait. Give long work to another process, and reply after later calls of Next.
+
+   It listens on this computer only, unless Options opens it to the network. There is no encryption: put a proxy with TLS
+   in front of a server that others reach. Copies of a Server are the same server. *)
+(** Answer HTTP requests. One loop serves many connections: Next moves all of them on and gives the next whole request. While
+    your program works on one, all others wait. Give long work to another process, and reply after later calls of Next.
+    It listens on this computer only, unless Options opens it to the network. There is no encryption: put a proxy with TLS in
+    front of a server that others reach. Copies of a Server are the same server. *)
+MODULE HTTP.Server;
+IMPORT HTTP, Syntax := HTTP.Internal.Syntax, M := HTTP.Message, P := HTTP.ServerProtocol, Wire := HTTP.Internal.Wire, Files := IO.Files, Bytes, Managed := Bytes.Managed, IO, Text, Time;
+
+CONST
+  (** Status 0: it worked. *)
+  Ok* = M.Ok;
+  (** Status 2: the code 205 cannot be sent. *)
+  Unsupported* = M.Unsupported;
+  (** Status 3: the headers together have more than 8 KiB. You can still reply. *)
+  TooLarge* = M.TooLarge;
+  (** Status 4: a content type or a header cannot be sent. You can still reply. *)
+  InvalidHeader* = M.InvalidHeader;
+  (** Status 16: Next: no request came in this time. Close: not all answers were gone. *)
+  TimedOut* = M.TimedOut;
+  (** Status 17: the client is gone or got 503, so nobody gets this answer. That is ordinary and no error of yours. *)
+  Lost* = M.Lost;
+  (** Status 19: this server is not open, or no longer. *)
+  Closed* = M.Closed;
+  (** Status 20: an option, a code or a length makes no sense. *)
+  InvalidRange* = M.InvalidRange;
+  (** Status 21: the server is open already, this request has its answer, or Write comes without Start. *)
+  InvalidState* = M.InvalidState;
+  (** Status 22: there is not enough memory, or the system has no more room for sockets. *)
+  NoMemory* = M.NoMemory;
+  (** Status 27: another program listens at this port. *)
+  PortTaken* = M.PortTaken;
+  (** Status 28: the system keeps this port for itself, as many do below 1024. *)
+  NotAllowed* = M.NotAllowed;
+  (** Status 29: ReplyFile cannot read the file. You can still reply. *)
+  NoFile* = M.NoFile;
+  (** Status 35: Next: there is room for the next piece of an answer that Write did not take whole. *)
+  HasRoom* = M.HasRoom;
+  (** Status 36: End came although the last Write had not taken all of its piece, so the answer broke off. *)
+  Unfinished* = M.Unfinished;
+  (** The length for Start if you do not know it yet. *)
+  Unknown* = P.Unknown;
+
+  (* What a connection waits for, and so which limit holds. *)
+  Idle = 0; Head = 1; Body = 2; Queued = 3; Asked = 4; Out = 5; Leaving = 6;
+  Grace = 1000;                            (* ms that a new connection has for its first byte before it may have to make room *)
+  LeaveMillis = 2000;                      (* for a client to read the last answer *)
+  PauseMillis = 100;                       (* after the system had no room for one more *)
+  MostLeavers = 128;                       (* who hung up before they were let in: in one turn, and in a row before it is no accident *)   (* LIMITS.md#leavers-at-the-door *)
+  BlockSize = 16384; RoomSize = 4194304; PieceSize = 8184;     (* PieceSize is what the protocol takes at once *)   (* LIMITS.md#blocks-for-moving *)
+  Turns = 16;                              (* pieces for one connection before the next has its turn *)   (* LIMITS.md#turns-of-one-connection *)
+  MostRate = 1000000000;                   (* so that rate times time fits a number *)   (* LIMITS.md#rate-times-time *)
+  MaxEvents = 64;                          (* before the clock and the limits are looked at again *)   (* LIMITS.md#turns-of-one-connection *)
+  Wide = 8;                                (* places in one node of the table. It limits nothing *)   (* LIMITS.md#layout-in-memory *)
+  MostRefusals = 100;                      (* that wait for NextRefusal, since not every program asks. The latest are kept *)   (* LIMITS.md#refusals-that-wait *)
+  Milli = 1000000; Never = 9223372036854775807;
+
+TYPE
+  (** How a server behaves. Fill it with Defaults and then change what you need.
+      allowNetwork, FALSE: only programs on this computer can connect, at 127.0.0.1 and ::1. hosts has the names that a
+      request may be for, with spaces between, such as tide.example. Any other gets 421. If it is empty, these are localhost,
+      127.0.0.1 and [::1] with this port. It must be filled if allowNetwork is TRUE. A single * allows any.
+      origins has further places that web pages may come from, with spaces between, such as https://tide.example. Pages of any
+      other origin get 403 for a request that could change something. A single * allows any. The pages of this server itself
+      always may: http:// with one of hosts and its port.
+      maxBody, 1048576 bytes of a body, else 413. maxHead, 16384 bytes in the first line and the headers, up to HTTP.MaxHead,
+      else 414 or 431. maxConnections, 64: then the one that has been idle longest makes room, or a new one waits. Each
+      takes about 96 KiB, and a file handle of the system.
+      headMillis, 10000 from the first byte of a request to the end of its head, else 408. bodyMillis, 30000 for a body.
+      writeMillis, 30000 for an answer. A longer body or answer goes on as long as leastRate, 1024 bytes a second, moves in
+      each such time. If not, the client gets 408, or the connection ends. answerMillis, 120000 from Next to your Reply or
+      Start, else the client gets 503. Then it counts from Start, from a Write and from HasRoom to the next Write or End, and the connection
+      ends in the middle of the answer. idleMillis, 60000 until a connection without a request is closed. *)
+  Options* = RECORD
+    allowNetwork*: BOOLEAN;
+    hosts*: STRING;
+    origins*: STRING;
+    maxBody*: INTEGER;
+    maxHead*: INTEGER;
+    maxConnections*: INTEGER;
+    headMillis*: INTEGER;
+    bodyMillis*: INTEGER;
+    answerMillis*: INTEGER;
+    writeMillis*: INTEGER;
+    leastRate*: INTEGER;
+    idleMillis*: INTEGER
+  END;
+
+  (** A request that waits for its answer. method, path, target, host, headers and body are those of HTTP.Message.Request, and
+      HTTP.Message.Query finds a value in the query. A copy is the same request, so you may keep it and reply later. *)
+  Request* = RECORD (M.Request)
+    place, line, id: INTEGER
+  END;
+
+  (** A server. Open fills it and Close ends it. A copy is the same server. *)
+  Server* = RECORD id: INTEGER END;
+
+  (** A request that never came to Next, because the server answered it itself. code is one of 400, 403, 408, 413, 414, 417,
+      421, 431, 501, 503 and 505, or 0 if the system let nobody else in, for want of memory or file handles. That stands here once
+      until somebody comes in again. why says the reason in words. It is safe to print, also what comes from the client. *)
+  Refusal* = RECORD
+    code*: INTEGER;
+    why*: STRING
+  END;
+
+  Conn = POINTER TO Connection;
+  Connection = RECORD
+    place, line, id: INTEGER;              (* its place in the table, its number, and the number of the request that Next gave *)
+    wire: Wire.Line; session: P.Session;
+    block: ARRAY BlockSize OF BYTE; at, count: INTEGER; hasEnded: BOOLEAN;
+    isDrained: BOOLEAN;                    (* the last read got all that was there. The system tells if more arrives *)
+    body: BYTES;
+    (* since: when this phase began, or the time that is measured for the rate. slow: how long the answer was on its way before
+       that, in the same measure. some: the bytes that moved in it. *)
+    phase, since, due, slow, some: INTEGER; moved: BOOLEAN;
+    hasMore: BOOLEAN;                      (* it had its turn and could have gone on. Not every system tells of such a one again *)
+    served, given, expired, noted: BOOLEAN;
+    wantsRoom, hasRoom: BOOLEAN;           (* the last Write did not take all, and: the program is to be told that it can go on *)
+    owed: INTEGER;                         (* bytes of the last piece that Write did not take: the answer is not whole without them *)
+    pieces: INTEGER;                       (* that Write has taken since the program came to this one *)
+    left: INTEGER;                         (* bytes of the body that Start announced, or Unknown *)
+    file: Files.File; hasFile: BOOLEAN;
+    prior, next: Conn;                     (* in the queue for Next. Both ways, so that leaving it takes the same time in a long one *)
+    before, after: Conn                    (* in the list of all, by since *)
+  END;
+
+  (* A place below Wide is in the first node. Any other goes on below it, at place MOD Wide, as place DIV Wide - 1. So the
+     table grows by one node at a time, and nothing in it moves. *)
+  Node = POINTER TO Places;
+  Places = RECORD conns: ARRAY Wide OF Conn; free: ARRAY Wide OF INTEGER; below: ARRAY Wide OF Node END;
+
+  (* A request whose client is gone, and whose program still waits for HasRoom. *)
+  Gone = POINTER TO RECORD request: Request; next: Gone END;
+
+  Handle = POINTER TO State;
+  State = RECORD
+    id: INTEGER; options: Options; setup: P.Setup; gate: Wire.Gate;
+    count: INTEGER; oldest, newest: Conn;  (* all of them, by since *)
+    table: Node; size, free: INTEGER;      (* places that were ever in use, and 1 + the first of those that are free again *)
+    isTight: BOOLEAN;                      (* the system had no room for the last one *)
+    leavers: INTEGER;                      (* who hung up at the door one after the other, since somebody came in, nobody was there or new ones had to wait *)
+    first, last: Conn; hasMore: BOOLEAN; gone: Gone;
+    refusals: ARRAY MostRefusals OF Refusal; firstRefusal, refused: INTEGER;
+    (* The time in ns that this server has spent in its own calls. What the program does between them does not count
+       against a client. wake is not later than the first limit that ends. *)
+    time, wake, pause: INTEGER; mark: Time.Instant;
+    next: Handle
+  END;
+
+VAR servers: Handle; lastId, lastLine, lastRequest: INTEGER; clock: Time.Clock;
+  leaving: ARRAY BlockSize OF BYTE;        (* what a connection sends next, between two lines of Move. Here it is not cleared each time *)
+  room: ARRAY RoomSize OF BYTE;            (* the same for a long body, which is copied whole and at once: that is 40 times faster than byte by byte. A longer one takes the other way *)
+
+PROCEDURE Find(id: INTEGER): Handle;
+VAR s: Handle;
+BEGIN s := servers; WHILE (s # NIL) & (s.id # id) DO s := s.next END
+RETURN s
+END Find;
+
+PROCEDURE Tick(s: Handle);
+VAR now: Time.Instant; gone: Time.Duration;
+BEGIN Time.Now(clock, now); IF Time.Elapsed(s.mark, now, gone) THEN INC(s.time, Time.InNanoseconds(gone)) END; s.mark := now
+END Tick;
+
+PROCEDURE Seconds(): INTEGER;
+VAR stamp: Time.Timestamp;
+BEGIN Time.Wall(clock, stamp)
+RETURN Time.UnixNanos(stamp) DIV 1000000000
+END Seconds;
+
+(* ---- Where they are ---- *)
+
+(* The node of this place, and its index there. NIL if there is none yet. *)
+PROCEDURE Reach(s: Handle; place: INTEGER; VAR index: INTEGER): Node;
+VAR n: Node;
+BEGIN n := s.table; WHILE (n # NIL) & (place >= Wide) DO n := n.below[place MOD Wide]; place := place DIV Wide - 1 END; index := place
+RETURN n
+END Reach;
+
+PROCEDURE At(s: Handle; place: INTEGER): Conn;
+VAR n: Node; c: Conn; i: INTEGER;
+BEGIN n := Reach(s, place, i); IF n # NIL THEN c := n.conns[i] END
+RETURN c
+END At;
+
+(* Give c a place. FALSE if there is no memory for one. *)
+PROCEDURE Settle(s: Handle; c: Conn): BOOLEAN;
+VAR n, above: Node; place, i: INTEGER;
+BEGIN
+  IF s.free > 0 THEN c.place := s.free - 1; n := Reach(s, c.place, i); s.free := n.free[i]
+  ELSE
+    place := s.size; IF s.table = NIL THEN NEW(s.table) END; n := s.table;
+    WHILE (n # NIL) & (place >= Wide) DO above := n; i := place MOD Wide; IF above.below[i] = NIL THEN NEW(above.below[i]) END; n := above.below[i]; place := place DIV Wide - 1 END;
+    i := place; IF n # NIL THEN c.place := s.size; INC(s.size) END
+  END;
+  IF n # NIL THEN n.conns[i] := c; INC(s.count) END
+RETURN n # NIL
+END Settle;
+
+PROCEDURE Fell(VAR n: Node);
+VAR i: INTEGER;
+BEGIN IF n # NIL THEN FOR i := 0 TO Wide - 1 DO Fell(n.below[i]) END; FREE(n) END
+END Fell;
+
+PROCEDURE Unlink(s: Handle; c: Conn);
+BEGIN
+  IF s.oldest = c THEN s.oldest := c.after ELSIF c.before # NIL THEN c.before.after := c.after END;
+  IF s.newest = c THEN s.newest := c.before ELSIF c.after # NIL THEN c.after.before := c.before END;
+  c.before := NIL; c.after := NIL
+END Unlink;
+
+(* Its time begins now. *)
+PROCEDURE Stamp(s: Handle; c: Conn);
+BEGIN
+  c.since := s.time;
+  IF s.newest # c THEN Unlink(s, c); c.before := s.newest; IF s.newest = NIL THEN s.oldest := c ELSE s.newest.after := c END; s.newest := c END
+END Stamp;
+
+(* ---- One connection ---- *)
+
+PROCEDURE CloseFile(c: Conn);
+VAR ignored: INTEGER;
+BEGIN IF c.hasFile THEN c.hasFile := FALSE; ignored := Files.Close(c.file) END
+END CloseFile;
+
+PROCEDURE Unqueue(s: Handle; c: Conn);
+BEGIN
+  IF (s.first = c) OR (c.prior # NIL) THEN
+    IF c.prior = NIL THEN s.first := c.next ELSE c.prior.next := c.next END;
+    IF c.next = NIL THEN s.last := c.prior ELSE c.next.prior := c.prior END
+  END;
+  c.prior := NIL; c.next := NIL; c.hasRoom := FALSE
+END Unqueue;
+
+(* For Next. *)
+PROCEDURE Enqueue(s: Handle; c: Conn);
+BEGIN c.prior := s.last; IF s.last = NIL THEN s.first := c ELSE s.last.next := c END; s.last := c
+END Enqueue;
+
+(* The client is gone. If the program waits for HasRoom, it has to hear that, or it would keep the rest of its answer for ever. *)
+PROCEDURE Tell(s: Handle; c: Conn);
+VAR g: Gone; ignored: INTEGER;
+BEGIN
+  IF c.wantsRoom OR c.hasRoom THEN
+    NEW(g); IF g # NIL THEN ignored := P.GetRequest(c.session, g.request); g.request.place := c.place; g.request.line := c.line; g.request.id := c.id; g.next := s.gone; s.gone := g END
+  END;
+  c.wantsRoom := FALSE; IF c.hasRoom THEN Unqueue(s, c) END
+END Tell;
+
+(* It has heard. An id of 0 stands for the first. *)
+PROCEDURE Forget(s: Handle; id: INTEGER);
+VAR g, before: Gone;
+BEGIN
+  g := s.gone; WHILE (g # NIL) & (id # 0) & (g.request.id # id) DO before := g; g := g.next END;
+  IF g # NIL THEN IF before = NIL THEN s.gone := g.next ELSE before.next := g.next END; FREE(g) END
+END Forget;
+
+PROCEDURE Drop(s: Handle; c: Conn);
+VAR n: Node; i: INTEGER;
+BEGIN
+  Tell(s, c);
+  Unqueue(s, c); Unlink(s, c); CloseFile(c); Wire.Drop(s.gate, c.wire);
+  n := Reach(s, c.place, i); n.conns[i] := NIL; n.free[i] := s.free; s.free := c.place + 1; DEC(s.count); FREE(c)
+END Drop;
+
+(* What the connection waits for now, and for how long. *)
+PROCEDURE Arm(s: Handle; c: Conn);
+VAR step, phase, millis, interest: INTEGER;
+BEGIN
+  step := P.Step(c.session); interest := Wire.Nothing;
+  IF c.phase = Leaving THEN phase := Leaving; interest := Wire.Readable; millis := LeaveMillis
+  ELSIF (step = P.Sending) OR c.hasFile THEN phase := Out; interest := Wire.Writable; millis := s.options.writeMillis
+  ELSIF step = P.Ready THEN IF c.given THEN phase := Asked; millis := s.options.answerMillis ELSE phase := Queued END
+  ELSIF step = P.Writing THEN phase := Asked; millis := s.options.answerMillis
+  ELSE
+    interest := Wire.Readable;
+    IF P.IsIdle(c.session) THEN phase := Idle; millis := s.options.idleMillis
+    ELSIF ~P.HasRequest(c.session) THEN phase := Head; millis := s.options.headMillis
+    ELSE phase := Body; millis := s.options.bodyMillis END
+  END;
+  IF (phase # c.phase) OR c.moved THEN
+    IF c.phase = Out THEN INC(c.slow, s.time - c.since) END; IF (phase # Out) & (phase # Asked) THEN c.slow := 0; c.some := 0 END;
+    Stamp(s, c); c.moved := FALSE
+  END;
+  c.phase := phase; c.due := c.since + millis * Milli; IF phase = Queued THEN c.due := Never ELSIF phase = Out THEN DEC(c.due, c.slow) END;
+  IF c.due < s.wake THEN s.wake := c.due END;
+  (* Leave it as it is while a request has its answer made. That saves two calls of the system for each of them, and Serve
+     takes it back if something arrives. *)
+  IF (interest # Wire.Nothing) & ~Wire.Want(s.gate, c.wire, interest, Wire.Doors + 1 + c.place) THEN Drop(s, c) END
+END Arm;
+
+(* Read what comes after the last answer and forget it. Closing at once would tear away the answer from a client that is
+   still sending. *)
+PROCEDURE Leave(s: Handle; c: Conn);
+VAR code, count, turns: INTEGER;
+BEGIN
+  REPEAT code := Wire.Read(c.wire, c.block, count); INC(turns) UNTIL (code # Wire.Ok) OR (turns = Turns);
+  IF (code = Wire.Ok) OR (code = Wire.Later) THEN Arm(s, c) ELSE Drop(s, c) END
+END Leave;
+
+(* The session is over. Gives why, or Ok if every answer was sent. *)
+PROCEDURE Finish(s: Handle; c: Conn): INTEGER;
+VAR reason: INTEGER;
+BEGIN
+  reason := P.Failure(c.session); Tell(s, c); CloseFile(c); c.given := FALSE;
+  IF c.hasEnded OR (reason # Ok) & (reason # InvalidRange) THEN Drop(s, c)
+  ELSE Wire.Finish(c.wire); c.phase := Leaving; c.moved := TRUE; Leave(s, c) END;
+  IF (reason = Closed) OR (reason = InvalidRange) THEN reason := Ok END
+RETURN reason
+END Finish;
+
+(* A piece of the file becomes a piece of the answer. If the file has become shorter, the connection ends early, and so the
+   client knows. *)
+PROCEDURE Refill(c: Conn);
+VAR block: ARRAY PieceSize OF BYTE; want, count, taken, status: INTEGER;
+BEGIN
+  want := LEN(block); IF want > c.left THEN want := c.left END;
+  IF (want > 0) & (Files.ReadSome(c.file, block, 0, want, count) = IO.Ok) & (count > 0) THEN
+    ASSERT(P.Write(c.session, block, 0, count, taken) = P.Ok); ASSERT(taken = count); DEC(c.left, count)
+  ELSE CloseFile(c); status := P.End(c.session) END
+END Refill;
+
+PROCEDURE Hear(c: Conn);
+VAR used: INTEGER; part: Bytes.Range;
+BEGIN
+  P.SetTime(c.session, Seconds()); P.Feed(c.session, c.block, c.at, c.count - c.at, used, part); INC(c.at, used);
+  IF part.count > 0 THEN INC(c.some, part.count); Wire.Append(c.body, c.block, part) END;
+  IF used = 0 THEN c.at := c.count END
+END Hear;
+
+PROCEDURE Note(s: Handle; code: INTEGER; why: STRING);
+VAR at: INTEGER;
+BEGIN
+  IF s.refused = MostRefusals THEN s.firstRefusal := (s.firstRefusal + 1) MOD MostRefusals; DEC(s.refused) END;
+  at := (s.firstRefusal + s.refused) MOD MostRefusals; s.refusals[at].code := code; s.refusals[at].why := why; INC(s.refused)
+END Note;
+
+(* Move one connection on as far as it goes without waiting. It may be gone after this, and then the reason is another
+   one than Ok if somebody waited for an answer. *)
+PROCEDURE Move(s: Handle; c: Conn): INTEGER;
+VAR step, code, start, count, gone, turns, reason: INTEGER; going: BOOLEAN;
+BEGIN
+  IF c.phase = Leaving THEN Leave(s, c)
+  ELSE
+    going := TRUE;
+    WHILE going DO
+      step := P.Step(c.session);
+      IF step = P.Sending THEN
+        IF P.Rest(c.session, room, start, count) THEN code := Wire.Write(c.wire, room, start, count, gone)
+        ELSE P.Output(c.session, leaving, count); code := Wire.Write(c.wire, leaving, 0, count, gone) END;
+        P.Sent(c.session, gone); INC(turns);
+        INC(c.some, gone);
+        IF code = Wire.Lost THEN P.Stop(c.session, Lost) ELSE going := (code = Wire.Ok) & (turns < Turns) END
+      ELSIF (step = P.Writing) & c.hasFile THEN Refill(c)
+      ELSIF step # P.Waiting THEN going := FALSE
+      ELSIF c.at < c.count THEN Hear(c)
+      ELSIF (turns >= Turns) OR c.isDrained THEN going := FALSE
+      ELSE
+        code := Wire.Read(c.wire, c.block, count); INC(turns);
+        IF code = Wire.Ok THEN c.at := 0; c.count := count; c.isDrained := count < LEN(c.block)
+        ELSIF code = Wire.Later THEN going := FALSE
+        ELSIF code = Wire.Ended THEN c.hasEnded := TRUE; P.Ended(c.session)
+        ELSE P.Stop(c.session, Lost) END
+      END
+    END;
+    IF ~c.noted & (P.RefusedWith(c.session) # 0) THEN c.noted := TRUE; Note(s, P.RefusedWith(c.session), P.WhyRefused(c.session)) END;
+    IF (step = P.Sending) & (code = Wire.Ok) THEN c.hasMore := TRUE; s.hasMore := TRUE END;
+    IF step = P.Over THEN reason := Finish(s, c)
+    ELSE
+      IF (step = P.Ready) & (c.phase # Queued) & ~c.given THEN Enqueue(s, c)
+      ELSIF (step = P.Writing) & c.wantsRoom THEN c.wantsRoom := FALSE; Enqueue(s, c); c.hasRoom := TRUE END;
+      Arm(s, c)
+    END
+  END
+RETURN reason
+END Move;
+
+(* The same for one that may have sent something. *)
+PROCEDURE Attend(s: Handle; c: Conn);
+VAR ignored: INTEGER;
+BEGIN c.isDrained := FALSE; ignored := Move(s, c)
+END Attend;
+
+(* The next request on this connection starts with nothing. *)
+PROCEDURE Answered(c: Conn);
+VAR none: BYTES;
+BEGIN c.wantsRoom := FALSE; c.given := FALSE; c.served := TRUE; c.body := none
+END Answered;
+
+(* ---- All of them ---- *)
+
+(* The one that makes room: idle for the longest time. A new one has a moment for its first byte. *)
+PROCEDURE Oldest(s: Handle): Conn;
+VAR c, oldest: Conn;
+BEGIN
+  c := s.oldest;
+  WHILE (c # NIL) & (oldest = NIL) DO
+    IF (c.phase = Idle) OR (c.phase = Leaving) THEN
+      IF ~((c.phase = Idle) & c.served) & (s.time - c.since < Grace * Milli) THEN IF c.since + Grace * Milli < s.wake THEN s.wake := c.since + Grace * Milli END
+      ELSE oldest := c END
+    END;
+    c := c.after
+  END
+RETURN oldest
+END Oldest;
+
+(* FALSE if there was nobody to go. One that turns out to have sent something stays. *)
+PROCEDURE MakeRoom(s: Handle): BOOLEAN;
+VAR c: Conn; place: INTEGER; found: BOOLEAN;
+BEGIN
+  c := Oldest(s); found := c # NIL;
+  IF found THEN place := c.place; Attend(s, c); c := At(s, place); IF (c # NIL) & ((c.phase = Idle) OR (c.phase = Leaving)) THEN Drop(s, c) END END
+RETURN found
+END MakeRoom;
+
+(* The system has no room for one more. That is told once, until somebody comes in again. *)
+PROCEDURE Pause(s: Handle);
+BEGIN
+  IF ~s.isTight THEN s.isTight := TRUE; Note(s, 0, "the system let nobody else in beside " + Text.FromInt(s.count) + " connections: it may lack memory or file handles") END;
+  s.pause := s.time + PauseMillis * Milli; IF s.pause < s.wake THEN s.wake := s.pause END
+END Pause;
+
+(* Those who stand at this door. Each has a line before another one is dropped for it, so nobody goes for nothing. Who hung up before costs
+   the others nothing: no pause and no place. Only if they never end is something wrong with the system, and then it gets its rest. *)
+PROCEDURE LetIn(s: Handle; door: INTEGER);
+VAR c: Conn; line, fresh: Wire.Line; code, failed: INTEGER; going, room: BOOLEAN;
+BEGIN
+  going := TRUE;
+  WHILE going DO
+    line := fresh; code := Wire.Accept(s.gate, door, line); going := FALSE;
+    IF code = Wire.Ok THEN
+      s.leavers := 0; NEW(c);
+      IF (c # NIL) & ~Settle(s, c) THEN FREE(c) END;
+      IF c = NIL THEN Wire.Drop(s.gate, line); Pause(s)
+      ELSE
+        s.isTight := FALSE; INC(lastLine); c.line := lastLine; c.wire := line; c.moved := TRUE; ASSERT(P.Open(c.session, s.setup) = P.Ok);
+        Arm(s, c); room := TRUE; WHILE room & (s.count > s.options.maxConnections) DO room := MakeRoom(s) END;
+        going := s.count < s.options.maxConnections
+      END
+    ELSIF code = Wire.Later THEN s.leavers := 0
+    ELSE
+      IF code = Wire.Left THEN INC(s.leavers); INC(failed) END;
+      IF (code = Wire.Left) & (s.leavers <= MostLeavers) THEN going := failed < MostLeavers
+      ELSE s.leavers := 0; room := MakeRoom(s); Pause(s) END
+    END
+  END
+END LetIn;
+
+(* The time is over, but enough has moved in it: measure anew. *)
+PROCEDURE IsQuick(s: Handle; c: Conn): BOOLEAN;
+VAR millis: INTEGER;
+BEGIN IF c.phase = Body THEN millis := s.options.bodyMillis ELSIF c.phase = Out THEN millis := s.options.writeMillis END
+RETURN (millis > 0) & (c.some * 1000 >= s.options.leastRate * millis)   (* LIMITS.md#rate-times-time *)
+END IsQuick;
+
+(* The time is over for this one. *)
+PROCEDURE Expire(s: Handle; c: Conn);
+VAR ignored: INTEGER;
+BEGIN
+  IF (c.phase = Idle) OR (c.phase = Leaving) THEN Drop(s, c)
+  ELSE
+    P.SetTime(c.session, Seconds());
+    IF c.phase = Asked THEN
+      c.expired := TRUE; Answered(c);
+      IF P.Step(c.session) = P.Ready THEN P.Refuse(c.session, 503) ELSE P.Stop(c.session, TimedOut) END
+    ELSIF c.phase = Out THEN P.Stop(c.session, TimedOut)
+    ELSE P.Refuse(c.session, 408) END;
+    ignored := Move(s, c)
+  END
+END Expire;
+
+(* Look once more at everyone whose time is over: what they sent may have come while the program was busy. One that moves
+   goes to the end of the list, and the count ends this before it is met again. *)
+PROCEDURE Sweep(s: Handle);
+VAR left, place: INTEGER; c, after: Conn;
+BEGIN
+  s.wake := Never; IF s.pause > s.time THEN s.wake := s.pause END; c := s.oldest;
+  FOR left := s.count TO 1 BY -1 DO
+    after := c.after;
+    IF (c.due <= s.time) & (c.phase # Asked) THEN place := c.place; Attend(s, c); c := At(s, place) END;
+    IF c # NIL THEN IF c.due <= s.time THEN IF IsQuick(s, c) THEN Stamp(s, c); c.slow := 0; c.some := 0; Arm(s, c) ELSE Expire(s, c) END ELSIF c.due < s.wake THEN s.wake := c.due END END;
+    c := after
+  END
+END Sweep;
+
+(* Take what has happened, or wait for it so long at most. FALSE if the system cannot wait. *)
+PROCEDURE Serve(s: Handle; millis: INTEGER): BOOLEAN;
+VAR code, token, wait, events, ignored, left: INTEGER; c, after: Conn; room: BOOLEAN;
+BEGIN
+  (* A Write may wait for what Sweep has just done, so after that there is no waiting here. *)
+  Tick(s); wait := millis; IF s.time >= s.wake THEN Sweep(s); wait := 0 END;
+  room := TRUE; WHILE room & (s.count > s.options.maxConnections) DO room := MakeRoom(s) END;
+  Wire.Watch(s.gate, (s.time >= s.pause) & ((s.count < s.options.maxConnections) OR (s.count = s.options.maxConnections) & (Oldest(s) # NIL)));
+  IF s.hasMore THEN wait := 0 END;
+  IF s.wake <= s.time THEN wait := 0 ELSIF (s.wake - s.time) DIV Milli < wait THEN wait := (s.wake - s.time) DIV Milli + 1 END;
+  REPEAT
+    code := Wire.Wait(s.gate, wait, token); Tick(s); INC(events); wait := 0;
+    IF code # Wire.Ok THEN
+    ELSIF token <= Wire.Doors THEN LetIn(s, token); events := MaxEvents
+    ELSE
+      c := At(s, token - Wire.Doors - 1);
+      IF c = NIL THEN
+      ELSIF (c.phase = Queued) OR (c.phase = Asked) THEN IF ~Wire.Want(s.gate, c.wire, Wire.Nothing, token) THEN Drop(s, c) END
+      ELSE Attend(s, c) END
+    END
+  UNTIL (code # Wire.Ok) OR (events >= MaxEvents) OR (events >= s.count);
+  IF s.hasMore THEN
+    s.hasMore := FALSE; c := s.oldest;
+    FOR left := s.count TO 1 BY -1 DO after := c.after; IF c.hasMore THEN c.hasMore := FALSE; ignored := Move(s, c) END; c := after END
+  END
+RETURN code # Wire.Lost
+END Serve;
+
+(* ---- Requests ---- *)
+
+(*! The loop of a server is made with this: there are no callbacks and no routes. Compare request.path yourself. *)
+(** Serve all connections until there is a whole request, or for this many milliseconds. Ok with a request: answer it with
+    Reply, Send, ReplyFile, or Start, Write and End, now or after later calls. HasRoom with a request that you know, see Id: Write did
+    not take all of its last piece, and now you can go on, or the client is gone, and Write will say so. It comes once after each such
+    Write, and never if there was none. TimedOut
+    if nothing came, Closed, InvalidRange or NoMemory, and then request is unchanged.
+    Answers leave and connections move only during the calls of this module, so call Next often. *)
+PROCEDURE Next*(VAR server: Server; millis: INTEGER; VAR request: Request): INTEGER;
+VAR s: Handle; c: Conn; status, left: INTEGER; until, now: Time.Instant; delay: Time.Duration; fresh: Request; good: BOOLEAN;
+BEGIN
+  s := Find(server.id);
+  IF s = NIL THEN status := Closed
+  ELSIF (millis < 0) OR (millis > Wire.MaxMillis) THEN status := InvalidRange
+  ELSE
+    Time.Now(clock, now); s.mark := now; ASSERT(Time.Milliseconds(millis, delay)); ASSERT(Time.Deadline(now, delay, until)); left := millis; IF (s.first # NIL) OR (s.gone # NIL) THEN left := 0 END;
+    REPEAT good := Serve(s, left); Time.Now(clock, now); Time.Remaining(now, until, delay); left := Time.WaitMillis(delay) UNTIL (s.first # NIL) OR (s.gone # NIL) OR (left = 0) OR ~good;
+    IF s.gone # NIL THEN request := s.gone.request; status := HasRoom; Forget(s, 0)
+    ELSIF s.first = NIL THEN status := TimedOut; IF ~good THEN status := NoMemory END
+    ELSE
+      c := s.first; status := Ok; IF c.hasRoom THEN status := HasRoom; c.pieces := 0 END; Unqueue(s, c);
+      IF status = Ok THEN c.pieces := 0; INC(lastRequest); c.id := lastRequest; c.given := TRUE; c.expired := FALSE; Arm(s, c) END;
+      ASSERT(P.GetRequest(c.session, fresh) = P.Ok); fresh.body := c.body; fresh.place := c.place; fresh.line := c.line; fresh.id := c.id;
+      request := fresh
+    END
+  END
+RETURN status
+END Next;
+
+(*! Why did somebody get 400, 403, 421 or 431 that your program never sent? This says it. *)
+(** The refusals that you have not seen yet, the oldest first, for a log. FALSE when there are no more. Of many only the last
+    100 are kept. Ask after Next. *)
+PROCEDURE NextRefusal*(VAR server: Server; VAR refusal: Refusal): BOOLEAN;
+VAR s: Handle; found: BOOLEAN; blank: Refusal;
+BEGIN
+  s := Find(server.id); IF s # NIL THEN found := s.refused > 0 END;
+  IF found THEN refusal := s.refusals[s.firstRefusal]; s.refusals[s.firstRefusal] := blank; s.firstRefusal := (s.firstRefusal + 1) MOD MostRefusals; DEC(s.refused) END
+RETURN found
+END NextRefusal;
+
+(* The connection that waits for the answer to this request. *)
+PROCEDURE Seek(server: Server; request: Request; VAR s: Handle; VAR c: Conn): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  s := Find(server.id); status := Ok;
+  IF s = NIL THEN status := Closed
+  ELSIF request.id = 0 THEN status := InvalidState
+  ELSE
+    c := At(s, request.place);
+    IF c = NIL THEN status := Lost
+    ELSIF (c.line # request.line) OR (c.id = request.id) & c.expired THEN status := Lost
+    ELSIF (c.id # request.id) OR ~c.given THEN status := InvalidState
+    ELSE Time.Now(clock, s.mark); P.SetTime(c.session, Seconds()) END
+  END
+RETURN status
+END Seek;
+
+(** Answer a request, once, with headers of your own. Date and Content-Length are set for you, and an answer to HEAD gets no
+    body. Ok says that the answer is on its way, not that it has arrived. If this is not Ok, nothing goes out. After
+    InvalidHeader, TooLarge, Unsupported and InvalidRange you can still reply. *)
+PROCEDURE Send*(VAR server: Server; request: Request; code: INTEGER; headers: M.Headers; body: BYTES): INTEGER;
+VAR s: Handle; c: Conn; status: INTEGER;
+BEGIN
+  status := Seek(server, request, s, c);
+  IF status = Ok THEN status := P.Reply(c.session, code, headers, body) END;
+  IF status = Ok THEN Answered(c); status := Move(s, c) END
+RETURN status
+END Send;
+
+(** Answer a request, once, with a code, a type such as text/plain; charset=utf-8, or no type if it is empty, and a body. The
+    results are those of Send. *)
+PROCEDURE Reply*(VAR server: Server; request: Request; code: INTEGER; contentType: STRING; body: BYTES): INTEGER;
+VAR headers: M.Headers; status: INTEGER;
+BEGIN
+  status := Ok; IF LEN(contentType) > 0 THEN status := M.Add(headers, "Content-Type", contentType) END;
+  IF status = Ok THEN status := Send(server, request, code, headers, body) END
+RETURN status
+END Reply;
+
+(** A number that all copies of this request share and no other request of this program has: to find what you keep for it. *)
+PROCEDURE Id*(request: Request): INTEGER;
+RETURN request.id
+END Id;
+
+(** Begin an answer in pieces. length is that of the whole body, or Unknown. Then call Write as often as you like, and End. A
+    client of HTTP/1.0 cannot see whether a body of unknown length is whole. The results are those of Send. *)
+PROCEDURE Start*(VAR server: Server; request: Request; code, length: INTEGER; headers: M.Headers): INTEGER;
+VAR s: Handle; c: Conn; status: INTEGER;
+BEGIN
+  status := Seek(server, request, s, c);
+  IF status = Ok THEN status := P.Start(c.session, code, length, headers) END;
+  IF status = Ok THEN c.left := length; c.owed := 0; status := Move(s, c) END
+RETURN status
+END Start;
+
+(* Write as much of piece as the connection takes without waiting, but after Turns blocks it is the turn of the others: a client who reads as
+   fast as the program writes would keep it for himself. *)
+PROCEDURE Put(s: Handle; VAR c: Conn; piece: BYTES; VAR at: INTEGER): INTEGER;
+VAR part: Bytes.Range; status, taken, place, line: INTEGER; block: ARRAY PieceSize OF BYTE; going: BOOLEAN;
+BEGIN
+  status := Ok; going := TRUE; place := c.place; line := c.line;
+  WHILE going & (at < LEN(piece)) & (c.pieces < Turns) DO
+    part.start := at; part.count := LEN(piece) - at; IF part.count > LEN(block) THEN part.count := LEN(block) END;
+    ASSERT(Managed.CopyFrom(piece, part, block, 0)); INC(c.pieces); status := P.Write(c.session, block, 0, part.count, taken); INC(at, taken);
+    IF c.left # Unknown THEN DEC(c.left, taken) END;
+    IF taken > 0 THEN
+      (* Move may have dropped it, also with Ok, and then c is no more. *)
+      c.moved := TRUE; status := Move(s, c); c := At(s, place);
+      IF status = Ok THEN IF c = NIL THEN status := Lost ELSIF c.line # line THEN status := Lost END END
+    END;
+    going := (status = Ok) & (taken > 0); IF going THEN going := P.Step(c.session) = P.Writing END
+  END
+RETURN status
+END Put;
+
+(* May this piece be written? *)
+PROCEDURE Check(server: Server; request: Request; count: INTEGER; VAR s: Handle; VAR c: Conn): INTEGER;
+VAR status, taken: INTEGER; none: ARRAY 1 OF BYTE;
+BEGIN
+  status := Seek(server, request, s, c); IF status = Lost THEN Forget(s, request.id) END;
+  IF status = Ok THEN status := P.Write(c.session, none, 0, 0, taken) END;
+  IF (status = Ok) & (c.owed > 0) & (count # c.owed) THEN status := InvalidState END;    (* the rest of the last piece would be missing *)
+  IF (status = Ok) & (c.left # Unknown) THEN IF count > c.left THEN status := InvalidRange END END;
+  IF status = Ok THEN c.wantsRoom := FALSE; IF c.hasRoom THEN Unqueue(s, c) END END
+RETURN status
+END Check;
+
+(*! examples/pieces sends long answers to many at once with this. *)
+(** Send the next piece of an answer that Start began, from its byte at on, as much as fits now, and never wait. at is moved on. If it does
+    not reach LEN(piece), keep both: Next gives HasRoom with this request, once, and then call Write with them again. That is also so after
+    128 KiB, so that the others have their turn: never call Write in a loop until at is at the end, for without Next such a loop runs for
+    ever. After the last piece call End. Lost if the client is gone, InvalidRange if the body would get longer than Start said or at is
+    outside of piece, InvalidState without Start, and also if something else than the rest of the last piece comes. *)
+PROCEDURE Write*(VAR server: Server; request: Request; piece: BYTES; VAR at: INTEGER): INTEGER;
+VAR s: Handle; c: Conn; status: INTEGER;
+BEGIN
+  IF (at < 0) OR (at > LEN(piece)) THEN status := InvalidRange ELSE status := Check(server, request, LEN(piece) - at, s, c) END;
+  IF status = Ok THEN status := Put(s, c, piece, at) END;
+  IF status = Ok THEN c.owed := LEN(piece) - at END;
+  IF (status = Ok) & (at < LEN(piece)) THEN IF P.Step(c.session) = P.Writing THEN Enqueue(s, c); c.hasRoom := TRUE ELSE c.wantsRoom := TRUE END END
+RETURN status
+END Write;
+
+(** All your other visitors wait while this waits for one client: a stranger who reads nothing holds up everybody for up to twice
+    writeMillis, or for as long as he likes if he reads slowly. So it is for programs that only you use. Send the next piece of an answer
+    that Start began, all of it. The results are those of Write. *)
+PROCEDURE WriteAndWait*(VAR server: Server; request: Request; piece: BYTES): INTEGER;
+VAR s: Handle; c: Conn; status, at: INTEGER;
+BEGIN
+  status := Check(server, request, LEN(piece), s, c);
+  WHILE (status = Ok) & (at < LEN(piece)) DO
+    c.owed := LEN(piece) - at;
+    IF P.Step(c.session) = P.Writing THEN c.pieces := 0; status := Put(s, c, piece, at) ELSIF ~Serve(s, Wire.MaxMillis) THEN status := NoMemory END;
+    IF status = Ok THEN status := Seek(server, request, s, c) END;
+    IF status = Ok THEN c.owed := LEN(piece) - at END
+  END
+RETURN status
+END WriteAndWait;
+
+(* The connection ends without the end of the answer, which tells the client that it is not whole. *)
+PROCEDURE Break(s: Handle; c: Conn);
+VAR ignored: INTEGER;
+BEGIN IF c.hasRoom THEN Unqueue(s, c) END; P.Stop(c.session, InvalidRange); Answered(c); ignored := Move(s, c)
+END Break;
+
+(** The body of an answer that Start began is whole. It is not if the last Write left something of its piece: then this gives Unfinished. If it
+    is shorter than Start said, this gives InvalidRange. In both cases the connection ends, which tells the client. *)
+PROCEDURE End*(VAR server: Server; request: Request): INTEGER;
+VAR s: Handle; c: Conn; status, reason: INTEGER;
+BEGIN
+  status := Seek(server, request, s, c); IF status = Lost THEN Forget(s, request.id) END;
+  IF status = Ok THEN
+    IF c.owed > 0 THEN Break(s, c); status := Unfinished
+    ELSE
+      IF c.hasRoom THEN Unqueue(s, c) END; status := P.End(c.session);
+      IF status # InvalidState THEN Answered(c); reason := Move(s, c); IF status = Ok THEN status := reason END END
+    END
+  END
+RETURN status
+END End;
+
+(** Give up an answer that Start began, for example when what you send cannot be read to its end. The connection ends, which tells the client that
+    the answer is not whole. That is so before the first Write too. A client that asked with HEAD has all it wanted and only loses the connection.
+    Lost if the client is gone already. InvalidState without Start: then nothing has left, and you can still Reply, or if the answer has ended. *)
+PROCEDURE Abort*(VAR server: Server; request: Request): INTEGER;
+VAR s: Handle; c: Conn; status, taken: INTEGER; none: ARRAY 1 OF BYTE;
+BEGIN
+  status := Seek(server, request, s, c); IF status = Lost THEN Forget(s, request.id) END;
+  IF status = Ok THEN status := P.Write(c.session, none, 0, 0, taken) END;
+  IF status = Ok THEN Break(s, c) END
+RETURN status
+END Abort;
+
+(** Answer with 200 and a file, which is read piece by piece while it is sent. NoFile if it cannot be read: you can still
+    reply. path is yours: never make it from request.path without a check, or a client can read any file. *)
+PROCEDURE ReplyFile*(VAR server: Server; request: Request; path, contentType: STRING): INTEGER;
+VAR s: Handle; c: Conn; status, size, ignored: INTEGER; headers: M.Headers; file: Files.File;
+BEGIN
+  status := Seek(server, request, s, c);
+  IF (status = Ok) & (LEN(contentType) > 0) THEN status := M.Add(headers, "Content-Type", contentType) END;
+  IF status = Ok THEN
+    IF Files.OpenRead(file, path) # IO.Ok THEN status := NoFile
+    ELSE
+      IF Files.Size(file, size) # IO.Ok THEN status := NoFile ELSE status := P.Start(c.session, 200, size, headers) END;
+      IF status = Ok THEN
+        c.file := file; c.hasFile := TRUE; c.left := size; Answered(c);
+        IF request.method = "HEAD" THEN CloseFile(c); ASSERT(P.End(c.session) = P.Ok) END;
+        status := Move(s, c)
+      ELSE ignored := Files.Close(file) END
+    END
+  END
+RETURN status
+END ReplyFile;
+
+(* ---- Open and close ---- *)
+
+(** Fill options with the usual values. Call this first, and then change what you need. Options that were never filled do not
+    mean that there are no limits: Open refuses them. *)
+PROCEDURE Defaults*(VAR options: Options);
+VAR blank: Options;
+BEGIN
+  options := blank; options.maxBody := 1048576; options.maxHead := HTTP.DefaultHead; options.maxConnections := 64;   (* LIMITS.md#defaults-of-the-server *)
+  options.headMillis := 10000; options.bodyMillis := 30000; options.answerMillis := 120000; options.writeMillis := 30000; options.leastRate := 1024; options.idleMillis := 60000   (* LIMITS.md#defaults-of-the-server *)
+END Defaults;
+
+PROCEDURE IsLimit(millis: INTEGER): BOOLEAN;
+RETURN (millis >= 1) & (millis <= Wire.MaxMillis)
+END IsLimit;
+
+(* A name that no request can have would keep everybody out, and nobody would know why. *)
+PROCEDURE AreHosts(hosts: STRING): BOOLEAN;
+VAR scan: Text.Scanner; item: STRING; good: BOOLEAN; some, i: INTEGER; data: ARRAY 300 OF BYTE;   (* LIMITS.md#room-for-a-host *)
+BEGIN
+  good := hosts = "*";
+  IF ~good & Text.Fields(hosts, " ", scan) THEN
+    good := TRUE;
+    WHILE good & Text.NextField(scan, item) DO
+      IF LEN(item) > 0 THEN
+        INC(some); good := LEN(item) <= LEN(data);
+        IF good THEN FOR i := 0 TO LEN(item) - 1 DO good := good & (ORD(item[i]) < 128); data[i] := ORD(item[i]) MOD 256 END; good := good & Syntax.IsHost(data, LEN(item)) END
+      END
+    END;
+    good := good & (some > 0)
+  END
+RETURN good
+END AreHosts;
+
+(* A slash after the host, or a name alone, would let nobody in, and nobody would know why. *)
+PROCEDURE AreOrigins(origins: STRING): BOOLEAN;
+VAR scan: Text.Scanner; item: STRING; good: BOOLEAN;
+BEGIN good := TRUE; IF (origins # "*") & Text.Fields(origins, " ", scan) THEN WHILE good & Text.NextField(scan, item) DO good := (LEN(item) = 0) OR M.IsOrigin(item) END END
+RETURN good
+END AreOrigins;
+
+(* The pages of this server itself, and those that the program allows. Empty for all. *)
+PROCEDURE Origins(options: Options; port: INTEGER): STRING;
+VAR scan: Text.Scanner; all, item, at: STRING;
+BEGIN
+  at := ":" + Text.FromInt(port);
+  IF options.origins # "*" THEN
+    IF options.hosts = "*" THEN all := "self" ELSIF options.hosts = "" THEN all := "http://localhost" + at + " http://127.0.0.1" + at + " http://[::1]" + at
+    ELSIF Text.Fields(options.hosts, " ", scan) THEN
+      WHILE Text.NextField(scan, item) DO IF LEN(item) > 0 THEN IF Text.LastIndex(item, ":") <= Text.LastIndex(item, "]") THEN item := item + at END; all := all + (" http://" + item) END END
+    END;
+    all := all + (" " + options.origins)
+  END
+RETURN all
+END Origins;
+
+(** Listen at this port, or at a free one if it is 0, see Port. Ok, PortTaken, NotAllowed, InvalidRange for the port or the
+    options, InvalidState if server is open already, or NoMemory. Call Next in a loop then, and Close at the end. *)
+PROCEDURE Open*(VAR server: Server; port: INTEGER; options: Options): INTEGER;
+VAR s: Handle; status: INTEGER; at: STRING;
+BEGIN
+  IF Find(server.id) # NIL THEN status := InvalidState
+  ELSIF (port < 0) OR (port > 65535) OR (options.maxBody < 0) OR (options.maxHead < 1) OR (options.maxHead > HTTP.MaxHead) OR (options.maxConnections < 1)   (* LIMITS.md#fixed-by-the-standards *)
+    OR ~IsLimit(options.headMillis) OR ~IsLimit(options.bodyMillis) OR ~IsLimit(options.answerMillis) OR ~IsLimit(options.writeMillis) OR ~IsLimit(options.idleMillis)
+    OR (options.leastRate < 1) OR (options.leastRate > MostRate) OR (LEN(options.hosts) = 0) & options.allowNetwork OR (LEN(options.hosts) > 0) & ~AreHosts(options.hosts) OR ~AreOrigins(options.origins) THEN status := InvalidRange
+  ELSE
+    NEW(s);
+    IF s = NIL THEN status := NoMemory
+    ELSE
+      status := Wire.OpenGate(s.gate, port, options.allowNetwork);
+      IF status # Ok THEN FREE(s)
+      ELSE
+        INC(lastId); s.id := lastId; s.options := options; s.wake := Never; Time.Now(clock, s.mark);
+        s.setup.maxBody := options.maxBody; s.setup.maxHead := options.maxHead; s.setup.hosts := options.hosts; s.setup.origins := Origins(options, s.gate.port); at := ":" + Text.FromInt(s.gate.port);
+        IF options.hosts = "*" THEN s.setup.hosts := "" ELSIF options.hosts = "" THEN s.setup.hosts := "localhost" + at + " 127.0.0.1" + at + " [::1]" + at END;
+        s.next := servers; servers := s; server.id := s.id
+      END
+    END
+  END
+RETURN status
+END Open;
+
+(** The port where the server listens, 0 if it is not open. *)
+PROCEDURE Port*(server: Server): INTEGER;
+VAR s: Handle; port: INTEGER;
+BEGIN s := Find(server.id); IF s # NIL THEN port := s.gate.port END
+RETURN port
+END Port;
+
+(* Somebody still gets an answer. *)
+PROCEDURE IsBusy(s: Handle): BOOLEAN;
+VAR c: Conn; busy: BOOLEAN;
+BEGIN c := s.oldest; WHILE (c # NIL) & ~busy DO busy := c.phase # Leaving; c := c.after END
+RETURN busy
+END IsBusy;
+
+(** Take no more connections, let the answers leave for this many milliseconds, and close. A request without an answer gets
+    503. Ok if every answer was sent, TimedOut if one was cut off. The server is closed after both. Closed or InvalidRange:
+    nothing has changed. *)
+PROCEDURE Close*(VAR server: Server; millis: INTEGER): INTEGER;
+VAR s, p: Handle; c, after: Conn; status, left, ignored: INTEGER; until, now: Time.Instant; delay: Time.Duration; good: BOOLEAN;
+BEGIN
+  s := Find(server.id); status := Ok;
+  IF s = NIL THEN status := Closed
+  ELSIF (millis < 0) OR (millis > Wire.MaxMillis) THEN status := InvalidRange
+  ELSE
+    Wire.ShutGate(s.gate); Time.Now(clock, now); s.mark := now; ASSERT(Time.Milliseconds(millis, delay)); ASSERT(Time.Deadline(now, delay, until));
+    c := s.oldest;
+    FOR left := s.count TO 1 BY -1 DO
+      after := c.after;
+      IF (c.phase = Queued) OR (c.phase = Asked) & (P.Step(c.session) = P.Ready) THEN
+        Unqueue(s, c); Answered(c); P.SetTime(c.session, Seconds()); P.Refuse(c.session, 503); ignored := Move(s, c)
+      ELSIF (c.phase = Asked) OR (c.phase = Out) & c.given THEN status := TimedOut; Drop(s, c)
+      ELSIF c.phase = Out THEN P.CloseSoon(c.session)
+      ELSIF c.phase # Leaving THEN Drop(s, c) END;
+      c := after
+    END;
+    good := TRUE; left := millis;
+    WHILE good & (left > 0) & (s.count > 0) DO good := Serve(s, left); Time.Now(clock, now); Time.Remaining(now, until, delay); left := Time.WaitMillis(delay) END;
+    IF IsBusy(s) THEN status := TimedOut END;
+    WHILE s.oldest # NIL DO Drop(s, s.oldest) END; WHILE s.gone # NIL DO Forget(s, 0) END; Fell(s.table);
+    Wire.CloseGate(s.gate);
+    IF servers = s THEN servers := s.next ELSE p := servers; WHILE p.next # s DO p := p.next END; p.next := s.next END;
+    FREE(s); server.id := 0
+  END
+RETURN status
+END Close;
+
+(** A status in words. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+RETURN M.Describe(status)
+END Describe;
+
+BEGIN Time.System(clock)
+END HTTP.Server.

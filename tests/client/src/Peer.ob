@@ -1,0 +1,223 @@
+MODULE Peer;
+(* A scripted server. It runs in a second process, which is this program started
+   again, because a client call does not return before the server has answered.
+   The test writes the script for one connection, starts it, makes the client
+   calls, and then asks what the server heard. *)
+IMPORT Diary, Sockets, Line, Host, Names, TCP := Net.TCP, P := Process.Children, Process, IO, Text, M := Bytes.Managed, B := Bytes;
+
+CONST Gone = "none, the server is gone";
+
+VAR child: P.Child; control: TCP.Stream; port*, portSix*, portOther*, names: INTEGER; script: BYTES;
+    heard: ARRAY 64 OF BYTES; kept: INTEGER;
+
+(* A step is a letter, a number in four bytes, and for W that many bytes. *)
+PROCEDURE Number(n: INTEGER): BYTES;
+VAR b: ARRAY 4 OF BYTE; i, rest: INTEGER;
+BEGIN
+  rest := n; FOR i := 3 TO 0 BY -1 DO b[i] := rest MOD 256; rest := rest DIV 256 END
+RETURN BYTES(b)
+END Number;
+
+PROCEDURE NumberIn(data: BYTES): INTEGER;
+VAR n, i: INTEGER;
+BEGIN
+  ASSERT(LEN(data) = 4); FOR i := 0 TO 3 DO n := n * 256 + data[i] END
+RETURN n
+END NumberIn;
+
+PROCEDURE Step(letter: CHAR; n: INTEGER);
+VAR b: ARRAY 1 OF BYTE;
+BEGIN b[0] := ORD(letter); script := script + (BYTES(b) + Number(n))
+END Step;
+
+(* ---- The script ---- *)
+
+PROCEDURE Accept*; BEGIN Step("A", 0) END Accept;           (* take the next connection *)
+PROCEDURE Hear*(count: INTEGER); BEGIN Step("R", count) END Hear;     (* read that many bytes *)
+PROCEDURE HearLine*; BEGIN Step("L", 0) END HearLine;       (* read up to the end of a line *)
+PROCEDURE HearHead*; BEGIN Step("M", 0) END HearHead;       (* read up to the empty line *)
+PROCEDURE AcceptSix*; BEGIN Step("B", 0) END AcceptSix;     (* the same on [::1], port portSix *)
+PROCEDURE AcceptOther*; BEGIN Step("O", 0) END AcceptOther; (* the same on 127.0.0.1, port portOther *)
+PROCEDURE Serve*; BEGIN Step("P", 0) END Serve;             (* the protocol of this library, until the client closes *)
+PROCEDURE Pause*(ms: INTEGER); BEGIN Step("D", ms) END Pause;
+PROCEDURE Pieces*(size: INTEGER); BEGIN Step("S", size) END Pieces;   (* 1 ms between pieces; 0 for no cuts *)
+PROCEDURE Protect*(kind: INTEGER); BEGIN Step("T", kind) END Protect;   (* TLS from here on, with a certificate of Line *)
+PROCEDURE End*; BEGIN Step("F", 0) END End;                 (* the end of TLS, without closing *)
+PROCEDURE Hang*; BEGIN Step("C", 0) END Hang;               (* close *)
+PROCEDURE HearAll*; BEGIN Step("E", 0) END HearAll;         (* read until the client closes *)
+
+PROCEDURE SayBytes*(data: BYTES);
+BEGIN Step("W", LEN(data)); script := script + data
+END SayBytes;
+
+PROCEDURE Say*(text: STRING);
+BEGIN SayBytes(Text.Encode(text))
+END Say;
+
+(* Answer the next lookup, see Names.Answer. *)
+PROCEDURE Name*(list: STRING);
+VAR data: BYTES;
+BEGIN data := Text.Encode(list); Step("N", LEN(data)); script := script + data
+END Name;
+
+PROCEDURE NameServer*(): STRING;
+RETURN "127.0.0.1:" + Text.FromInt(names)
+END NameServer;
+
+PROCEDURE Go*;
+VAR blank: BYTES;
+BEGIN ASSERT(Sockets.Write(control, Number(LEN(script)) + script)); script := blank
+END Go;
+
+(* The reply after its size. *)
+PROCEDURE Whole(size: BYTES): BYTES;
+VAR n: INTEGER; data: BYTES;
+BEGIN n := NumberIn(size); data := Sockets.Read(control, n); ASSERT(LEN(data) = n)
+RETURN data
+END Whole;
+
+(* The steps of the last script by letter, and when each began. *)
+PROCEDURE Steps*(): STRING;
+VAR text: STRING; at: INTEGER; size: BYTES;
+BEGIN
+  text := Gone; Step("V", 0);
+  IF Sockets.Write(control, Number(LEN(script)) + script) THEN Sockets.Idle(control); size := Sockets.Read(control, 4); IF LEN(size) = 4 THEN ASSERT(Text.Decode(Whole(size), text, at) = 0) END END;
+  script := Text.Encode("")
+RETURN text
+END Steps;
+
+(* What the next Hear or HearAll of the script read. *)
+PROCEDURE HeardBytes*(): BYTES;
+VAR data: BYTES;
+BEGIN Step("G", 0); Go; data := Whole(Sockets.Read(control, 4))
+RETURN data
+END HeardBytes;
+
+PROCEDURE Heard*(): STRING;
+VAR s: STRING; at: INTEGER;
+BEGIN ASSERT(Text.Decode(HeardBytes(), s, at) = 0)
+RETURN s
+END Heard;
+
+(* Nobody has asked for a name or connected since the script last took someone. *)
+PROCEDURE Untouched*(): BOOLEAN;
+BEGIN Step("U", 0); Go
+RETURN NumberIn(Sockets.Read(control, 4)) = 0
+END Untouched;
+
+(* Drop questions and connections that nobody took. *)
+PROCEDURE Settle*;
+VAR ignored: BOOLEAN;
+BEGIN ignored := Untouched()
+END Settle;
+
+PROCEDURE Start*;
+VAR listener: TCP.Listener; at: INTEGER; name: STRING; args: ARRAY 1 OF STRING;
+BEGIN
+  Sockets.Listen(listener, at); ASSERT(Process.ProgramName(name) = Process.Ok);
+  args[0] := Text.FromInt(at); ASSERT(P.Start(child, name, args, 1) = P.Ok);
+  Sockets.Accept(listener, control); ASSERT(TCP.CloseListener(listener) = IO.Ok);
+  Sockets.Idle(control); port := NumberIn(Sockets.Read(control, 4)); portSix := NumberIn(Sockets.Read(control, 4)); portOther := NumberIn(Sockets.Read(control, 4)); names := NumberIn(Sockets.Read(control, 4))
+END Start;
+
+PROCEDURE Stop*;
+VAR outcome: P.Outcome;
+BEGIN
+  Step("Q", 0); Go; ASSERT(P.Wait(child, 15000, outcome) = P.Ok); ASSERT(P.Succeeded(outcome));
+  ASSERT(TCP.Close(control) = IO.Ok)
+END Stop;
+
+(* ---- The other process ---- *)
+
+(* What was heard is kept until the test asks. It cannot take it earlier, while its
+   own client call is waiting for the rest of the script. *)
+PROCEDURE Keep(data: BYTES);
+BEGIN heard[kept] := data; INC(kept)
+END Keep;
+
+PROCEDURE Report(VAR to: TCP.Stream);
+VAR i: INTEGER;
+BEGIN
+  ASSERT(kept > 0); ASSERT(Sockets.Write(to, Number(LEN(heard[0])) + heard[0])); DEC(kept);
+  FOR i := 0 TO kept - 1 DO heard[i] := heard[i + 1] END
+END Report;
+
+(* Read until the bytes end with this, or the stream ends. *)
+PROCEDURE Until(VAR client: TCP.Stream; mark: BYTES): BYTES;
+VAR data, one: BYTES; block: ARRAY 65536 OF BYTE; n, k: INTEGER; found: BOOLEAN;
+BEGIN
+  REPEAT
+    one := Line.Read(client, 1); IF LEN(one) = 1 THEN block[n] := one[0]; INC(n) END;
+    k := 0; WHILE (k < LEN(mark)) & (k < n) & (block[n - 1 - k] = mark[LEN(mark) - 1 - k]) DO INC(k) END; found := k = LEN(mark)
+  UNTIL found OR (LEN(one) = 0);
+  ASSERT(M.Freeze(block, n, data) = M.Ok)
+RETURN data
+END Until;
+
+PROCEDURE Speak(VAR client: TCP.Stream; data: BYTES; size: INTEGER);
+VAR at, n: INTEGER; ok: BOOLEAN; block: ARRAY 256 OF BYTE; piece: BYTES; i: INTEGER;
+BEGIN
+  IF size = 0 THEN ok := Line.Write(client, data)
+  ELSE
+    ok := TRUE;
+    WHILE ok & (at < LEN(data)) DO
+      n := LEN(data) - at; IF n > size THEN n := size END;
+      FOR i := 0 TO n - 1 DO block[i] := data[at + i] END;
+      ASSERT(M.Freeze(block, n, piece) = M.Ok); ok := Line.Write(client, piece); INC(at, n); Sockets.Sleep(1)
+    END
+  END
+END Speak;
+
+PROCEDURE Part(data: BYTES; start, count: INTEGER): BYTES;
+VAR part: B.Range; block: ARRAY 4096 OF BYTE; result, piece: BYTES;
+BEGIN
+  part.start := start;
+  WHILE part.start < start + count DO
+    part.count := start + count - part.start; IF part.count > LEN(block) THEN part.count := LEN(block) END;
+    ASSERT(M.CopyFrom(data, part, block, 0)); ASSERT(M.Freeze(block, part.count, piece) = M.Ok);
+    result := result + piece; INC(part.start, part.count)
+  END
+RETURN result
+END Part;
+
+(* Do scripts until one says Q, or until the test is gone. A script is read whole
+   before it runs, because the test may only make its client call after that. *)
+PROCEDURE Work*(test: INTEGER);
+VAR listener, six, other: TCP.Listener; from, client: TCP.Stream; list: STRING; own, ownSix, ownOther, asked, bad, at, n, size, letter, ignored: INTEGER;
+    head, steps: BYTES; going: BOOLEAN;
+BEGIN
+  Sockets.Listen(listener, own); Sockets.ListenSix(six, ownSix); Sockets.Listen(other, ownOther); Names.Open(asked); Sockets.Connect(from, test); Line.Prepare;
+  ASSERT(Sockets.Write(from, Number(own) + (Number(ownSix) + (Number(ownOther) + Number(asked)))));
+  going := TRUE;
+  WHILE going DO
+    Sockets.Idle(from); head := Sockets.Read(from, 4); at := 0;
+    IF LEN(head) = 0 THEN going := FALSE ELSE steps := Sockets.Read(from, NumberIn(head)) END;
+    WHILE going & (at < LEN(steps)) DO
+      letter := steps[at]; n := NumberIn(Part(steps, at + 1, 4)); INC(at, 5); IF CHR(letter) # "V" THEN IF at = 5 THEN Diary.Begin END; Diary.Note(STR(CHR(letter))) END;
+      CASE CHR(letter) OF
+        "A": ignored := TCP.Close(client); Sockets.Accept(listener, client); size := 0; kept := 0; Line.Fresh
+      | "B": ignored := TCP.Close(client); Sockets.Accept(six, client); size := 0; kept := 0; Line.Fresh
+      | "O": ignored := TCP.Close(client); Sockets.Accept(other, client); size := 0; kept := 0; Line.Fresh
+      | "P": Host.Serve(client)
+      | "N": ASSERT(Text.Decode(Part(steps, at, n), list, bad) = 0); INC(at, n); Names.Answer(list)
+      | "U": ASSERT(Sockets.Write(from, Number(Names.Waiting() + (Sockets.Untaken(listener) + (Sockets.Untaken(six) + Sockets.Untaken(other))))))
+      | "R": Keep(Line.Read(client, n))
+      | "L": Keep(Until(client, BYTES("\r\n"::bytes)))
+      | "M": Keep(Until(client, BYTES("\r\n\r\n"::bytes)))
+      | "E": Keep(Line.Read(client, 1000000000))
+      | "G": Report(from)
+      | "W": Speak(client, Part(steps, at, n), size); INC(at, n)
+      | "S": size := n
+      | "D": Sockets.Sleep(n)
+      | "C": ASSERT(TCP.Close(client) = IO.Ok)
+      | "T": Keep(Line.Protect(client, n))
+      | "F": Line.End(client)
+      | "V": ASSERT(Sockets.Write(from, Number(LEN(Text.Encode(Diary.Read()))) + Text.Encode(Diary.Read())))
+      | "Q": going := FALSE
+      END
+    END
+  END;
+  ignored := TCP.Close(client); ignored := TCP.Close(from); ASSERT(TCP.CloseListener(listener) = IO.Ok);
+  ASSERT(TCP.CloseListener(six) = IO.Ok); ASSERT(TCP.CloseListener(other) = IO.Ok); Names.Shut; Line.Forget
+END Work;
+END Peer.

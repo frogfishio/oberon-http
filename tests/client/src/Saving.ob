@@ -1,0 +1,52 @@
+MODULE Saving;
+IMPORT C := HTTP.Client, M := HTTP.Message, Files := IO.Files, IO, Kit, Peer, Text;
+
+VAR answer: C.Answer; c: C.Client; Name: STRING;        (* of the file *)
+
+PROCEDURE Has(text: STRING): BOOLEAN;
+VAR found: STRING; report: Files.Report;
+BEGIN ASSERT(Files.ReadText(Name, 1000000, found, report) = IO.Ok)
+RETURN found = text
+END Has;
+
+PROCEDURE Is(status: INTEGER): BOOLEAN;
+BEGIN Peer.Go
+RETURN C.Save(c, Kit.base, Name, answer) = status
+END Is;
+
+(* A server that gives this, and a client that keeps nothing. *)
+PROCEDURE Serve(reply: STRING);
+BEGIN C.Close(c); Kit.Open(c); Peer.Accept; Kit.Answer(reply)
+END Serve;
+
+PROCEDURE Run*;
+VAR why, i: INTEGER; options: C.Options; big: STRING; report: Files.Report; request: C.Request;
+BEGIN
+  Name := "http-client-" + Text.FromInt(Peer.port) + ".tmp"; big := Kit.Many("0123456789", 50000);
+  Serve(Kit.Page("404 Not Found", "", "no such page"));
+  ASSERT(Is(C.NotSaved));  (* the first page *)
+  ASSERT(Kit.Is(answer, 404, "no such page") & (answer.saved = -1));
+  ASSERT(Files.ReadText(Name, 100, big, report) # IO.Ok); big := Kit.Many("0123456789", 50000);
+  Serve(Kit.Page("200 OK", "", "one")); ASSERT(Is(C.Ok)); ASSERT(Kit.Is(answer, 200, "") & (answer.saved = 3)); ASSERT(Has("one"));
+  Serve(Kit.Page("201 Created", "", big)); ASSERT(Is(C.Ok)); ASSERT(answer.saved = 500000); ASSERT(Has(big));
+  Serve("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ntwo\r\n0\r\n\r\n"); ASSERT(Is(C.Ok)); ASSERT(Has("two"));
+  (* The file stays as it is. *)
+  Serve(Kit.Page("500 Oh", "", "sorry")); ASSERT(Is(C.NotSaved)); ASSERT(Kit.Is(answer, 500, "sorry")); Serve(Kit.Page("206 Partial Content", "", "tw")); ASSERT(Is(C.NotSaved)); ASSERT(Kit.Is(answer, 206, "tw")); Serve(Kit.Page("304 Not Modified", "", "")); ASSERT(Is(C.NotSaved)); ASSERT(answer.code = 304);
+  Serve("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\ntres"); Peer.Hang; ASSERT(Is(C.Lost)); ASSERT(Kit.Nothing(answer)); Serve("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nthree\r\n"); Peer.Hang; ASSERT(Is(C.Lost)); ASSERT(Kit.Nothing(answer));
+  Serve("HTTP/1.1 200 OK\r\n\r\nthree"); Peer.Hang; ASSERT(Is(C.Lost)); ASSERT(answer.mayBeCut & (answer.code = 200) & (answer.saved = -1)); ASSERT(Has("two"));
+  (* One that was never there gives no file either, and the error page has a limit too. *)
+  options := Kit.options; options.maxBody := 4; options.maxSave := 10; C.Close(c); ASSERT(C.Open(c, options) = C.Ok); Peer.Accept; Kit.Answer(Kit.Page("404 No", "", "none at")); Peer.Accept; Kit.Answer(Kit.Page("200 OK", "", "0123456789")); Kit.Answer(Kit.Page("200 OK", "", "0123456789a"));
+  ASSERT(Is(C.NotSaved)); ASSERT(Kit.Is(answer, 404, "none") & answer.mayBeCut); ASSERT(Is(C.Ok)); ASSERT(Has("0123456789")); ASSERT(Is(C.TooLarge)); ASSERT(Kit.Nothing(answer)); ASSERT(Has("0123456789"));
+  options.allowUnknownLength := TRUE; C.Close(c); ASSERT(C.Open(c, options) = C.Ok); Peer.Accept; Kit.Answer("HTTP/1.1 200 OK\r\n\r\nthree"); Peer.Hang; ASSERT(Is(C.Ok)); ASSERT(answer.mayBeCut & (answer.saved = 5)); ASSERT(Has("three"));
+  (* Through a redirect, whose own page is not the file. *)
+  Serve(Kit.Page("302 There", "Location: /there\r\n", "moved")); Kit.Answer(Kit.Page("200 OK", "", "there")); ASSERT(Is(C.Ok)); ASSERT((answer.redirects = 1) & (answer.saved = 5)); ASSERT(Has("there")); Serve(Kit.Page("302 There", "", "moved")); ASSERT(Is(C.NotSaved)); ASSERT(Kit.Is(answer, 302, "moved")); ASSERT(Has("there"));
+  (* A name that cannot be written: nobody is asked. *)
+  Peer.Settle; ASSERT(C.Save(c, Kit.base, "no-such-folder/x", answer) = C.CannotWrite); ASSERT(C.Save(c, Kit.base, "", answer) = C.CannotWrite); ASSERT(Kit.Nothing(answer)); ASSERT(Peer.Untouched());
+  (* A report that needs a token, and more than a GET. *)
+  request.method := "POST"; request.url := Kit.base + "/report"; request.body := Text.Encode("{}"); ASSERT(M.AddSecret(request.headers, "Authorization", "Bearer t") = C.Ok); Serve(Kit.Page("200 OK", "", "report")); Peer.Go; ASSERT(C.SaveTo(c, request, Name, answer) = C.Ok); ASSERT(answer.saved = 6); ASSERT(Has("report")); ASSERT(Peer.Heard() = "POST /report HTTP/1.1\r\n" + Kit.hostLine + "Authorization: Bearer t\r\nContent-Length: 2\r\n\r\n");
+  Peer.Settle; request.method := "HEAD"; ASSERT(C.SaveTo(c, request, Name, answer) = C.InvalidRange); request.method := "GET"; request.url := "http://a b/"; ASSERT(C.SaveTo(c, request, Name, answer) = C.InvalidUrl); ASSERT(Kit.Nothing(answer)); ASSERT(Has("report")); ASSERT(Peer.Untouched());
+  (* The file stays when the time is over. *)
+  options := Kit.options; options.timeoutMillis := 300; C.Close(c); ASSERT(C.Open(c, options) = C.Ok); Peer.Accept; Peer.HearHead; Kit.Begin; ASSERT(Is(C.TimedOut)); ASSERT(Kit.Took(290, 3000)); ASSERT(Has("report"));
+  C.Close(c); FOR i := 1 TO 2 DO ASSERT((Files.Remove(Name, why) = IO.Ok) = (i = 1)) END
+END Run;
+END Saving.

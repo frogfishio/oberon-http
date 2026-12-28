@@ -1,0 +1,153 @@
+MODULE HTTP;
+IMPORT Syntax := HTTP.Internal.Syntax, Bytes;
+
+CONST
+  (** Bytes in the head of an answer. A longer one is refused with TooLarge. *)
+  MaxAnswerHead* = 65536;   (* LIMITS.md#head-that-comes *)
+
+(** Reads the answers of a server, for a client. Call ResetAnswer before the first byte of each. The rules for where a message
+    ends are those of Parser. *)
+TYPE Answer* = RECORD (Frame)
+  head: ARRAY MaxAnswerHead OF BYTE;
+  reason: Bytes.Range;
+  code: INTEGER;
+  toHead, unmarked, headDone: BOOLEAN
+END;
+
+(** Begin an answer whose body may have maxBody bytes. toHead says that the request was HEAD: its answer has no body, whatever
+    the head announces. FALSE if maxBody is negative, and then nothing changes. *)
+PROCEDURE ResetAnswer*(VAR a: Answer; maxBody: INTEGER; toHead: BOOLEAN): BOOLEAN;
+BEGIN
+  IF maxBody >= 0 THEN
+    Rewind(a, maxBody, TRUE); a.most := MaxAnswerHead; a.code := 0; a.toHead := toHead; a.unmarked := FALSE; a.headDone := FALSE
+  END;
+  RETURN maxBody >= 0
+END ResetAnswer;
+
+(* HTTP/1.1 or HTTP/1.0, a space, three digits, and a phrase after another space. Some servers leave out the last
+   space together with the phrase. *)
+PROCEDURE StatusLine(VAR a: Answer; stop: INTEGER): INTEGER;
+VAR i, code: INTEGER; ok: BOOLEAN;
+BEGIN
+  code := Malformed; a.isOld := (stop >= 12) & (a.head[7] = 48);   (* LIMITS.md#fixed-by-the-standards *)
+  IF a.isOld THEN a.head[7] := 49 END;
+  ok := (stop >= 12) & Named(a.head, 0, 8, VersionName) & (a.head[8] = 32)   (* LIMITS.md#fixed-by-the-standards *)
+        & Syntax.IsDigit(a.head[9]) & Syntax.IsDigit(a.head[10]) & Syntax.IsDigit(a.head[11]) & ((stop = 12) OR (a.head[12] = 32));
+  FOR i := 13 TO stop - 1 DO ok := ok & ((a.head[i] >= 32) & (a.head[i] # 127) OR (a.head[i] = 9)) END;
+  IF ok THEN
+    a.code := 100 * (a.head[9] - 48) + 10 * (a.head[10] - 48) + a.head[11] - 48;
+    a.reason.start := 13; a.reason.count := stop - 13;
+    IF stop = 12 THEN a.reason.start := 12; a.reason.count := 0 END;
+    a.close := a.isOld;
+    IF (a.code >= 100) & (a.code <= 599) THEN code := NeedMore END   (* LIMITS.md#fixed-by-the-standards *)
+  END;
+  RETURN code
+END StatusLine;
+
+(* RFC 9112, section 6.3. *)
+PROCEDURE AnswerBody(VAR a: Answer): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := Headers;
+  IF (a.code < 200) & (a.chunked OR a.hasLength) THEN code := Malformed   (* LIMITS.md#fixed-by-the-standards *)
+  ELSIF a.toHead OR (a.code < 200) OR (a.code = 304) THEN a.state := CompleteState   (* LIMITS.md#fixed-by-the-standards *)
+  ELSIF a.code = 204 THEN
+    (* Whoever announces a body here may also send it. What follows cannot be trusted. *)
+    a.state := CompleteState; IF a.chunked OR (a.length > 0) THEN a.close := TRUE END
+  ELSIF a.chunked OR a.hasLength THEN code := EnterBody(a)
+  ELSE a.state := OpenState; a.unmarked := TRUE; a.close := TRUE
+  END;
+  RETURN code
+END AnswerBody;
+
+PROCEDURE AnswerByte(VAR a: Answer; ch: INTEGER): INTEGER;
+VAR code, count: INTEGER; lineEnd: BOOLEAN;
+BEGIN
+  code := HeadByte(a, a.head, ch, lineEnd);
+  IF lineEnd THEN
+    count := a.used - a.first - 2;
+    IF a.first = 0 THEN code := StatusLine(a, count)
+    ELSIF count = 0 THEN a.ready := TRUE; a.headDone := TRUE; code := AnswerBody(a)
+    ELSE
+      code := HeadField(a, a.head, a.first, a.first + count); IF code = NeedMore THEN Mark(a, a.first) END
+    END;
+    a.first := a.used
+  END;
+  RETURN code
+END AnswerByte;
+
+(** Read from src[start] on, at most count bytes, and give one event, as Feed does. After an answer with a code below 200,
+    such as 100, another one follows: call ResetAnswer and go on with the rest. *)
+PROCEDURE FeedAnswer*(VAR a: Answer; src: ARRAY OF BYTE; start, count: INTEGER;
+                      VAR consumed: INTEGER; VAR body: Bytes.Range): INTEGER;
+VAR code, pos, stop: INTEGER;
+BEGIN
+  consumed := 0;
+  IF a.state = ErrorState THEN code := a.error
+  ELSIF ~Bytes.ValidRange(LEN(src), start, count) THEN code := InvalidRange
+  ELSE
+    pos := start; stop := start + count; code := NeedMore;
+    IF a.state = HeadState THEN
+      WHILE (pos < stop) & (code = NeedMore) DO code := AnswerByte(a, src[pos]); INC(pos) END;
+      IF (code = Malformed) OR (code = TooLarge) OR (code = Unsupported) THEN Reject(a, code) END
+    ELSE code := FeedBody(a, src, pos, stop, body)
+    END;
+    consumed := pos - start
+  END;
+  RETURN code
+END FeedAnswer;
+
+(** Call this when the server will send nothing more. Done if the answer is complete, also if its body ends with the
+    connection, see Unmarked. End if none has begun, Truncated if it was cut off, or the reason why it was refused before. *)
+PROCEDURE FinishAnswer*(VAR a: Answer): INTEGER;
+BEGIN RETURN EndOfInput(a) END FinishAnswer;
+
+(** Whether the whole answer has been read. *)
+PROCEDURE AnswerComplete*(a: Answer): BOOLEAN;
+BEGIN RETURN a.state = CompleteState END AnswerComplete;
+
+(** Whether the code and the fields are known. They stay so if the body is refused afterwards. *)
+PROCEDURE AnswerHeadComplete*(a: Answer): BOOLEAN;
+BEGIN RETURN a.headDone END AnswerHeadComplete;
+
+(** The code of the answer, such as 404. 0 until its first line is read. *)
+PROCEDURE AnswerCode*(a: Answer): INTEGER;
+BEGIN RETURN a.code END AnswerCode;
+
+(** TRUE if nothing in the head says how long the body is: it ends with the connection, and nobody can tell whether it was cut
+    off. *)
+PROCEDURE Unmarked*(a: Answer): BOOLEAN;
+BEGIN RETURN a.unmarked END Unmarked;
+
+(** Whether the answer is complete and the connection may be used for another request. *)
+PROCEDURE AnswerKeepAlive*(a: Answer): BOOLEAN;
+BEGIN RETURN (a.state = CompleteState) & ~a.close END AnswerKeepAlive;
+
+(** How many fields have been read. They stay readable after an error in the body. *)
+PROCEDURE AnswerFieldCount*(a: Answer): INTEGER;
+BEGIN RETURN a.fieldCount END AnswerFieldCount;
+
+(** The ranges of the name and the value of a field, from index 0 on in the order they came. CopyAnswer gets the bytes. FALSE
+    if there is no such field. *)
+PROCEDURE AnswerField*(a: Answer; index: INTEGER; VAR name, value: Bytes.Range): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := (index >= 0) & (index < a.fieldCount);
+  IF ok THEN Locate(a, a.head, index, name, value) END;
+  RETURN ok
+END AnswerField;
+
+(** Copy the bytes of a range that this answer gave to dst, from dst[start] on. FALSE if they do not fit, and then dst is
+    unchanged. *)
+PROCEDURE CopyAnswer*(a: Answer; part: Bytes.Range; VAR dst: ARRAY OF BYTE; start: INTEGER): BOOLEAN;
+BEGIN
+  RETURN Bytes.ValidRange(a.used, part.start, part.count) & Bytes.Copy(a.head, part.start, part.count, dst, start)
+END CopyAnswer;
+
+(** The range of the words after the code, which may be empty. They are foreign text and have no meaning. FALSE before the
+    first line is read. *)
+PROCEDURE AnswerReason*(a: Answer; VAR part: Bytes.Range): BOOLEAN;
+BEGIN IF a.code > 0 THEN part := a.reason END;
+  RETURN a.code > 0
+END AnswerReason;
+END HTTP.

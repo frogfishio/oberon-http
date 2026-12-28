@@ -1,0 +1,578 @@
+(* Requests and answers as plain values: codes, headers, the decoded path and the query. ClientProtocol and
+   ServerProtocol share it, and so do Client and Server. *)
+(** Requests and answers as plain values: headers, the decoded path, the query, the host, dates, and the statuses that the
+    client and the server share. *)
+MODULE HTTP.Message;
+IMPORT HTTP, Syntax := HTTP.Internal.Syntax, Flat := HTTP.Internal.Flat, URI, Percent := URI.Percent, Bytes, Managed := Bytes.Managed, Text;
+
+CONST
+  (** It worked. *)
+  Ok* = 0;
+  (** The host or the target cannot go into a request. *)
+  InvalidUrl* = 1;
+  (** HTTP has this, but this library does not. *)
+  Unsupported* = 2;
+  (** Over a limit. *)
+  TooLarge* = 3;
+  (** The name or the value cannot go into a header, or the name is one that is set for you, such as Host and Content-Length. *)
+  InvalidHeader* = 4;
+  (** The server may have done what the request says, or not. *)
+  OutcomeUnknown* = 11;
+  (** Credentials would cross the network unprotected, or a server sends the client from https to http. That request was not
+      sent. *)
+  NotEncrypted* = 13;
+  (** The name has no address. *)
+  NoHost* = 14;
+  (** No server took the connection. *)
+  NoConnection* = 15;
+  (** The time was over. *)
+  TimedOut* = 16;
+  (** The connection broke. *)
+  Lost* = 17;
+  (** The other side does not follow HTTP. *)
+  Corrupt* = 18;
+  (** The connection ended between two requests, or this client or server is not open. *)
+  Closed* = 19;
+  (** An argument makes no sense. *)
+  InvalidRange* = 20;
+  (** This call does not fit here. *)
+  InvalidState* = 21;
+  (** There is not enough memory. *)
+  NoMemory* = 22;
+  (** The server sent the request on more often than the options allow. *)
+  TooManyRedirects* = 24;
+  (** The file could not be written or replaced. *)
+  CannotWrite* = 25;
+  (** The server answered with a code outside 200 to 299, so no file was written. See answer.code. *)
+  NotSaved* = 26;
+  (** Another program listens there. *)
+  PortTaken* = 27;
+  (** The system keeps this port for itself. *)
+  NotAllowed* = 28;
+  (** There is no such file, or it cannot be read. *)
+  NoFile* = 29;
+  (** The certificate does not prove that this is the server of the URL. Nothing was sent. *)
+  NotTrusted* = 31;
+  (** The connection could not be protected. Nothing was sent. *)
+  NotSecure* = 32;
+  (** The server has nothing newer than TLS 1.2. *)
+  OldProtocol* = 33;
+  (** The certificates that the system trusts were not found. *)
+  NoSystemRoots* = 34;
+  (** HTTP.Server only: the client has taken what waited, and there is room for the next piece of an answer. *)
+  HasRoom* = 35;
+  (** HTTP.Server only: End came although the last Write had not taken all of its piece. So the connection ended without the end of the answer. *)
+  Unfinished* = 36;
+  (** The file /etc/hosts is there but cannot be read. It may redirect or block the name, so nobody was asked. *)
+  HostsUnreadable* = 30;
+  PartSize = 9;                   (* bytes in parts for one header *)   (* LIMITS.md#layout-in-memory *)
+  Longest = 17;                   (* the longest name that is reserved, transfer-encoding *)   (* LIMITS.md#layout-in-memory *)
+  Few = 64; Short = 4096; Word = 256;   (* a head with more headers, a longer one, or a longer word takes the slower way *)   (* LIMITS.md#blocks-for-moving *)
+
+TYPE
+  (** A list of headers in the order they were added or came. An unused variable is an empty list, and an assignment copies
+      it. Add, Get and Find work on it. *)
+  Headers* = RECORD
+    text: STRING;                (* the names and values without anything between them *)
+    parts: BYTES;                (* for each header where its value begins and ends in text, 4 bytes each, and 1 if it is secret *)
+    count: INTEGER
+  END;
+
+  (** What a server receives. method is as it was sent, such as GET. path is decoded and has no . or .. in it, such as /tide
+      north. target is as it was sent, /tide%20north?day=1, and Query finds a value in it. host is the host that the request
+      is for, with the port if one was sent: from a target such as http://tide.example/x, else from the Host field. headers
+      are all that came, and body the whole body, empty if there is none. *)
+  Request* = RECORD
+    method*: STRING;
+    path*: STRING;
+    target*: STRING;
+    host*: STRING;
+    headers*: Headers;
+    body*: BYTES
+  END;
+
+  (** What a client receives. code is such as 200 or 404, and 0 if there is no answer. reason has the server's words about it,
+      which are foreign text. headers are all that came, and body the whole body. mayBeCut is TRUE if the body ended with the
+      connection, so that nobody can tell whether all of it is here. *)
+  Answer* = RECORD
+    code*: INTEGER;
+    reason*: STRING;
+    headers*: Headers;
+    body*: BYTES;
+    mayBeCut*: BOOLEAN
+  END;
+
+(* ---- Headers ---- *)
+
+(* These decide where a message ends or what becomes of the connection. *)
+PROCEDURE IsReserved(name: STRING): BOOLEAN;
+VAR low: STRING;
+BEGIN IF LEN(name) <= Longest THEN low := Flat.Small(name) END
+RETURN (low = "host") OR (low = "connection") OR (low = "content-length") OR (low = "transfer-encoding") OR (low = "te") OR (low = "trailer")
+  OR (low = "upgrade") OR (low = "keep-alive") OR (low = "proxy-connection") OR (low = "expect") OR (low = "http2-settings")
+END IsReserved;
+
+(* Whether one of the names below has this length. So most headers need no copy in small letters. *)
+PROCEDURE MayBeCredential(length: INTEGER): BOOLEAN;
+RETURN (length = 6) OR (length = 13) OR (length = 19)
+END MayBeCredential;
+
+PROCEDURE IsCredential(name: STRING): BOOLEAN;
+VAR low: STRING;
+BEGIN IF MayBeCredential(LEN(name)) THEN low := Flat.Small(name) END
+RETURN (low = "authorization") OR (low = "cookie") OR (low = "proxy-authorization")
+END IsCredential;
+
+PROCEDURE Check(name, value: STRING): INTEGER;
+VAR i, size: INTEGER; good: BOOLEAN;
+BEGIN
+  size := LEN(value); good := (LEN(name) > 0) & ~IsReserved(name);
+  FOR i := 0 TO LEN(name) - 1 DO good := good & Syntax.IsNameByte(ORD(name[i])) END;
+  FOR i := 0 TO size - 1 DO good := good & (ORD(value[i]) < 127) & Syntax.IsValueByte(ORD(value[i])) END;
+  (* A reader drops blanks at both ends, so what arrives would differ. *)
+  IF good & (size > 0) THEN good := (value[0] # " ") & (value[0] # "\t") & (value[size - 1] # " ") & (value[size - 1] # "\t") END;
+  IF ~good THEN i := InvalidHeader ELSE i := Ok END
+RETURN i
+END Check;
+
+(* Where the value of a header begins and ends in text, and whether it is secret, as Split and IsSecret read it. *)
+PROCEDURE Mark(VAR part: ARRAY OF BYTE; at, middle, stop: INTEGER; isSecret: BOOLEAN);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO 3 DO part[at + i] := ASR(middle, 8 * i) MOD 256; part[at + 4 + i] := ASR(stop, 8 * i) MOD 256 END; part[at + 8] := ORD(isSecret)   (* LIMITS.md#fixed-by-the-standards *)
+END Mark;
+
+(* Append without a copy of what is there: x := x + y extends x in its place if nobody else holds it, and only in this form. *)
+PROCEDURE Put(VAR h: Headers; name, value: STRING; isSecret: BOOLEAN);
+VAR text: STRING; parts, none: BYTES; part: ARRAY PartSize OF BYTE; middle, stop: INTEGER;
+BEGIN
+  middle := LEN(h.text) + LEN(name); stop := middle + LEN(value);
+  Mark(part, 0, middle, stop, isSecret);
+  text := h.text; h.text := ""; text := text + (name + value); h.text := text;
+  parts := h.parts; h.parts := none; parts := parts + BYTES(part); h.parts := parts; INC(h.count)
+END Put;
+
+(* Where the header at this index begins, where its value does, and where that ends. *)
+PROCEDURE Split(h: Headers; index: INTEGER; VAR start, middle, stop: INTEGER);
+VAR at, i: INTEGER;
+BEGIN
+  at := index * PartSize; start := 0; middle := 0; stop := 0;
+  FOR i := 3 TO 0 BY -1 DO IF index > 0 THEN start := 256 * start + h.parts[at - PartSize + 4 + i] END; middle := 256 * middle + h.parts[at + i]; stop := 256 * stop + h.parts[at + 4 + i] END
+END Split;
+
+PROCEDURE IsSecret(h: Headers; index: INTEGER): BOOLEAN;
+RETURN h.parts[index * PartSize + 8] = 1
+END IsSecret;
+
+PROCEDURE Piece(h: Headers; start, stop: INTEGER): STRING;
+RETURN Flat.Piece(h.text, start, stop - start)
+END Piece;
+
+PROCEDURE Append(VAR h: Headers; name, value: STRING; isSecret: BOOLEAN): INTEGER;
+VAR status: INTEGER;
+BEGIN status := Check(name, value); IF status = Ok THEN Put(h, name, value, isSecret) END
+RETURN status
+END Append;
+
+(** Add a header, such as Content-Type with text/plain. The value is ASCII without blanks at its ends. A name may be added
+    more than once. Ok, or InvalidHeader, and then h is as it was. Names that decide where a message ends or what
+    becomes of the connection, such as Host, Content-Length, Connection and Upgrade, are set for you and refused here. *)
+PROCEDURE Add*(VAR h: Headers; name, value: STRING): INTEGER;
+RETURN Append(h, name, value, IsCredential(name))
+END Add;
+
+(*! For an API key or a token in a header of its own, use this and not Add: Add would send it along to another server after a
+    redirect. *)
+(** Add a header that no other server may see, such as X-Api-Key. HTTP.Client sends it over an unprotected connection only to
+    this computer, and drops it when a redirect leads elsewhere. Authorization and Cookie are treated like this in any case.
+    The results are those of Add. *)
+PROCEDURE AddSecret*(VAR h: Headers; name, value: STRING): INTEGER;
+RETURN Append(h, name, value, TRUE)
+END AddSecret;
+
+(** How many headers there are. *)
+PROCEDURE Count*(h: Headers): INTEGER;
+RETURN h.count
+END Count;
+
+(** The header at this index, from 0 to Count(h) - 1. FALSE if there is none, and then name and value are unchanged. *)
+PROCEDURE Get*(h: Headers; index: INTEGER; VAR name, value: STRING): BOOLEAN;
+VAR found: BOOLEAN; start, middle, stop: INTEGER;
+BEGIN
+  found := (index >= 0) & (index < h.count);
+  IF found THEN Split(h, index, start, middle, stop); name := Piece(h, start, middle); value := Piece(h, middle, stop) END
+RETURN found
+END Get;
+
+PROCEDURE Small(ch: CHAR): INTEGER;
+VAR code: INTEGER;
+BEGIN code := ORD(ch); IF (code >= 65) & (code <= 90) THEN INC(code, 32) END
+RETURN code
+END Small;
+
+(** The value of the first header with this name, in capitals or not. FALSE if there is none, and then value is unchanged. *)
+PROCEDURE Find*(h: Headers; name: STRING; VAR value: STRING): BOOLEAN;
+VAR i, k, start, middle, stop, size: INTEGER; found: BOOLEAN;
+BEGIN
+  size := LEN(name);
+  WHILE ~found & (i < h.count) DO
+    Split(h, i, start, middle, stop); INC(i);
+    IF middle - start = size THEN
+      k := 0; WHILE (k < size) & (Small(h.text[start + k]) = Small(name[k])) DO INC(k) END;
+      found := k = size; IF found THEN value := Piece(h, middle, stop) END
+    END
+  END
+RETURN found
+END Find;
+
+(** Whether one of the headers is for one server only: Authorization, Cookie, Proxy-Authorization, or one that came with
+    AddSecret. *)
+PROCEDURE HasSecret*(h: Headers): BOOLEAN;
+VAR i: INTEGER; found: BOOLEAN;
+BEGIN FOR i := 0 TO h.count - 1 DO found := found OR IsSecret(h, i) END
+RETURN found
+END HasSecret;
+
+(** Take out the headers for one server only, see HasSecret, before you send the rest to another one. *)
+PROCEDURE DropSecrets*(VAR h: Headers);
+VAR i: INTEGER; name, value: STRING; kept: Headers;
+BEGIN FOR i := 0 TO h.count - 1 DO IF ~IsSecret(h, i) THEN ASSERT(Get(h, i, name, value)); Put(kept, name, value, FALSE) END END; h := kept
+END DropSecrets;
+
+(* ---- What arrived ---- *)
+
+(* Header values have no agreed encoding. This is UTF-8 if it can be, else each byte is one character. *)
+PROCEDURE Foreign(data: ARRAY OF BYTE; part: Bytes.Range): STRING;
+VAR text: STRING; at, i: INTEGER;
+BEGIN IF Text.DecodeField(data, part, text, at) # 0 THEN text := ""; FOR i := part.start TO part.start + part.count - 1 DO text := text + STR(CHR(data[i])) END END
+RETURN text
+END Foreign;
+
+PROCEDURE Place(VAR h: Headers; name, value: STRING);
+BEGIN Put(h, name, value, IsCredential(name))
+END Place;
+
+(* "/a/./b/../c" is "/a/c". FALSE if ".." climbs above the root. The path begins with a slash, and out has room for one more
+   character. A stranger decides how many segments there are, so each character is moved once and taken back once at most, and no
+   text is made on the way. *)
+PROCEDURE Straighten(VAR out: ARRAY OF CHAR; count: INTEGER; VAR path: STRING): BOOLEAN;
+VAR at, stop, n, i: INTEGER; good, up, open: BOOLEAN;
+BEGIN
+  good := TRUE;
+  WHILE good & (at < count) DO
+    stop := at + 1; WHILE (stop < count) & (out[stop] # "/") DO INC(stop) END;
+    open := FALSE; up := FALSE; IF stop - at = 2 THEN open := out[at + 1] = "." ELSIF stop - at = 3 THEN up := (out[at + 1] = ".") & (out[at + 2] = "."); open := up END;
+    IF up THEN REPEAT DEC(n) UNTIL (n < 0) OR (out[n] = "/"); good := n >= 0
+    ELSIF ~open THEN FOR i := at TO stop - 1 DO out[n + i - at] := out[i] END; INC(n, stop - at) END;
+    at := stop
+  END;
+  IF good THEN IF open THEN out[n] := "/"; INC(n) END; out[n] := 0X; path := STR(out) END
+RETURN good
+END Straighten;
+
+(* -1 if it is none. *)
+PROCEDURE Digit(ch: CHAR): INTEGER;
+VAR value: INTEGER;
+BEGIN
+  value := -1;
+  IF (ch >= "0") & (ch <= "9") THEN value := ORD(ch) - 48 ELSIF (ch >= "A") & (ch <= "F") THEN value := ORD(ch) - 55 ELSIF (ch >= "a") & (ch <= "f") THEN value := ORD(ch) - 87 END
+RETURN value
+END Digit;
+
+(* The character at i without its escape, and the place of the next one. FALSE for what is not ASCII, and for what no address
+   can hold: URI.Percent has the last word about those. *)
+PROCEDURE Next(raw: STRING; VAR i: INTEGER; VAR ch: CHAR): BOOLEAN;
+VAR value: INTEGER;
+BEGIN
+  ch := raw[i]; INC(i); value := ORD(ch); IF ch <= " " THEN value := -1 END;
+  IF ch = "%" THEN
+    value := -1;
+    IF i + 1 < LEN(raw) THEN IF (Digit(raw[i]) >= 0) & (Digit(raw[i + 1]) >= 0) THEN value := 16 * Digit(raw[i]) + Digit(raw[i + 1]); INC(i, 2) END END
+  END;
+  IF (value >= 0) & (value < 127) THEN ch := CHR(value) ELSE value := -1 END
+RETURN value >= 0
+END Next;
+
+(* Only letters, digits, slashes, - and _: there is nothing to decode. *)
+PROCEDURE IsPlain(raw: STRING): BOOLEAN;
+VAR i, ch: INTEGER; plain: BOOLEAN;
+BEGIN
+  plain := TRUE;
+  WHILE plain & (i < LEN(raw)) DO
+    ch := ORD(raw[i]); INC(i);
+    plain := (ch = 47) OR (ch = 45) OR (ch = 95) OR (ch >= 97) & (ch <= 122) OR (ch >= 65) & (ch <= 90) OR (ch >= 48) & (ch <= 57)
+  END
+RETURN plain
+END IsPlain;
+
+(* A path that the program can compare and split without a surprise. An escaped slash or backslash would become one
+   that was not there when somebody else, such as a proxy, looked at the path. out has room for one character more than raw. *)
+PROCEDURE DecodeInto(raw: STRING; VAR out: ARRAY OF CHAR; VAR path: STRING): BOOLEAN;
+VAR text: STRING; i, at, count, lost: INTEGER; good: BOOLEAN; ch: CHAR;
+BEGIN
+  good := TRUE;
+  WHILE good & (i < LEN(raw)) DO at := i; good := Next(raw, i, ch); IF good THEN out[count] := ch; INC(count); IF (ch = "/") & (i - at > 1) THEN INC(lost) END END END;
+  IF ~good THEN
+    good := Percent.Decode(raw, text, at) = Percent.Ok;
+    IF good THEN count := LEN(text); FOR i := 0 TO count - 1 DO out[i] := text[i] END; lost := Text.Count(text, "/") - Text.Count(raw, "/") END
+  END;
+  good := good & (lost = 0);
+  FOR i := 0 TO count - 1 DO good := good & (out[i] # "\\") & (out[i] # 0X) END
+RETURN good & Straighten(out, count, path)
+END DecodeInto;
+
+PROCEDURE DecodeLong(raw: STRING; VAR path: STRING): BOOLEAN;
+VAR out: ARRAY HTTP.MaxHead + 1 OF CHAR;
+RETURN DecodeInto(raw, out, path)
+END DecodeLong;
+
+(* An array is cleared each time, so the large one is only for a path that needs it. *)
+PROCEDURE Decode(raw: STRING; VAR path: STRING): BOOLEAN;
+VAR out: ARRAY Word OF CHAR; good: BOOLEAN;
+BEGIN IF LEN(raw) < LEN(out) THEN good := DecodeInto(raw, out, path) ELSE good := DecodeLong(raw, path) END
+RETURN good
+END Decode;
+
+(* Each % has its two digits, and the bytes are UTF-8. *)
+PROCEDURE IsQuery(raw: STRING): BOOLEAN;
+VAR i, at: INTEGER; ch: CHAR; good: BOOLEAN; ignored: STRING;
+BEGIN good := TRUE; WHILE good & (i < LEN(raw)) DO good := Next(raw, i, ch) END
+RETURN good OR (Percent.DecodeValue(raw, ignored, at) = Percent.Ok)
+END IsQuery;
+
+PROCEDURE DecodePath(raw: STRING; VAR path: STRING): BOOLEAN;
+VAR good: BOOLEAN;
+BEGIN good := IsPlain(raw); IF good THEN path := raw ELSE good := Decode(raw, path) END
+RETURN good
+END DecodePath;
+
+(* The path and the query of a target as it was sent. The absolute form has a scheme and a host before them, and may leave
+   the slash out. *)
+PROCEDURE SplitTarget(target: STRING; VAR path, query: STRING);
+VAR whole: STRING; i: INTEGER;
+BEGIN
+  i := Text.Find(target, "?"); IF i < 0 THEN path := target; query := "" ELSE path := Flat.Piece(target, 0, i); query := Flat.Piece(target, i + 1, LEN(target) - i - 1) END;
+  IF ~Text.StartsWith(path, "/") THEN
+    whole := path; i := Text.Find(whole, "://");
+    IF i >= 0 THEN i := Text.FindFrom(whole, "/", i + 3); IF i < 0 THEN path := "/" ELSE path := Flat.Piece(whole, i, LEN(whole) - i) END END
+  END
+END SplitTarget;
+
+PROCEDURE Long(p: HTTP.Parser; part: Bytes.Range): STRING;
+VAR data: ARRAY HTTP.MaxHead OF BYTE;
+BEGIN ASSERT(HTTP.Copy(p, part, data, part.start))
+RETURN Foreign(data, part)
+END Long;
+
+(* The text of a part of the head. An array is cleared each time, so the large one is only for a part that needs it. *)
+PROCEDURE Taken(p: HTTP.Parser; part: Bytes.Range): STRING;
+VAR data: ARRAY Word OF BYTE; here: Bytes.Range; text: STRING;
+BEGIN
+  IF part.count > LEN(data) THEN text := Long(p, part) ELSE here.count := part.count; ASSERT(HTTP.Copy(p, part, data, 0)); text := Foreign(data, here) END
+RETURN text
+END Taken;
+
+PROCEDURE IsASCII(data: ARRAY OF BYTE; count: INTEGER): BOOLEAN;
+VAR i: INTEGER;
+BEGIN WHILE (i < count) & (data[i] < 128) DO INC(i) END
+RETURN i = count
+END IsASCII;
+
+(* The headers in one go, as Put would make them one by one. FALSE for more than fits here, and for one that is not ASCII,
+   where a byte is not a character. *)
+PROCEDURE Gather(p: HTTP.Parser; VAR h: Headers): BOOLEAN;
+VAR data: ARRAY Short OF BYTE; parts: ARRAY Few * PartSize OF BYTE; name, value, all: Bytes.Range; i, count, middle: INTEGER; fits: BOOLEAN; text: STRING; marks: BYTES;
+BEGIN
+  count := HTTP.HeaderCount(p); fits := count <= Few;
+  WHILE fits & (i < count) DO
+    ASSERT(HTTP.HeaderAt(p, i, name, value)); middle := all.count + name.count; fits := middle + value.count <= LEN(data);
+    IF fits THEN
+      ASSERT(HTTP.Copy(p, name, data, all.count) & HTTP.Copy(p, value, data, middle)); all.count := middle + value.count;
+      Mark(parts, i * PartSize, middle, all.count, MayBeCredential(name.count) & IsCredential(Taken(p, name))); INC(i)
+    END
+  END;
+  fits := fits & IsASCII(data, all.count);
+  IF fits THEN text := Foreign(data, all); ASSERT(Managed.Freeze(parts, count * PartSize, marks) = Managed.Ok); h.text := text; h.parts := marks; h.count := count END
+RETURN fits
+END Gather;
+
+(** Fill r with the request whose head p has read, without its body. Ok, or the code to refuse the request with, which is 400:
+    the path cannot be decoded, has an encoded slash, a backslash or NUL, or climbs above the root, or the query is malformed.
+    Then r is unchanged. *)
+PROCEDURE FromParser*(p: HTTP.Parser; VAR r: Request): INTEGER;
+VAR name, value: Bytes.Range; i, code: INTEGER; fresh: Request; path, query, ignored: STRING;
+BEGIN
+  code := 400;
+  IF HTTP.Method(p, name) & HTTP.Target(p, value) THEN
+    fresh.method := Taken(p, name); fresh.target := Taken(p, value); SplitTarget(fresh.target, path, query);
+    IF HTTP.Authority(p, value) THEN fresh.host := Taken(p, value) END;
+    IF fresh.target = "*" THEN fresh.path := "*"; code := Ok
+    ELSIF DecodePath(path, fresh.path) & IsQuery(query) THEN code := Ok END;
+    IF ~Gather(p, fresh.headers) THEN
+      FOR i := 0 TO HTTP.HeaderCount(p) - 1 DO ASSERT(HTTP.HeaderAt(p, i, name, value)); Place(fresh.headers, Taken(p, name), Taken(p, value)) END
+    END;
+    IF (LEN(fresh.host) = 0) & Find(fresh.headers, "Host", ignored) THEN fresh.host := ignored END;
+    IF code = Ok THEN r := fresh END
+  END
+RETURN code
+END FromParser;
+
+(** Fill r with the answer whose head a has read, without its body. *)
+PROCEDURE FromAnswer*(a: HTTP.Answer; VAR r: Answer);
+VAR data: ARRAY HTTP.MaxAnswerHead OF BYTE; name, value: Bytes.Range; i: INTEGER; fresh: Answer;
+BEGIN
+  fresh.code := HTTP.AnswerCode(a); fresh.mayBeCut := HTTP.Unmarked(a);
+  IF HTTP.AnswerReason(a, value) THEN ASSERT(HTTP.CopyAnswer(a, value, data, value.start)); fresh.reason := Foreign(data, value) END;
+  FOR i := 0 TO HTTP.AnswerFieldCount(a) - 1 DO
+    ASSERT(HTTP.AnswerField(a, i, name, value)); ASSERT(HTTP.CopyAnswer(a, name, data, name.start) & HTTP.CopyAnswer(a, value, data, value.start)); Place(fresh.headers, Foreign(data, name), Foreign(data, value))
+  END;
+  r := fresh
+END FromAnswer;
+
+(*! For the parameters of a GET request use this. It does not read a form in the body of a POST. *)
+(** The value of the first pair with this name in the query, decoded: with ?day=1&place=a+b the name place gives the text a b.
+    A name without = has an empty value. FALSE if there is none, and then value is unchanged. *)
+PROCEDURE Query*(r: Request; name: STRING; VAR value: STRING): BOOLEAN;
+VAR path, query, pair, left, right, text: STRING; scan: Text.Scanner; found, more: BOOLEAN; at: INTEGER;
+BEGIN
+  SplitTarget(r.target, path, query); more := (LEN(query) > 0) & Text.Fields(query, "&", scan) & Text.NextField(scan, pair);
+  WHILE more & ~found DO
+    IF ~Text.Cut(pair, "=", left, right) THEN left := pair; right := "" END;
+    IF (LEN(pair) > 0) & (Percent.DecodeValue(left, text, at) = Percent.Ok) & (text = name) & (Percent.DecodeValue(right, text, at) = Percent.Ok) THEN value := text; found := TRUE
+    ELSE more := Text.NextField(scan, pair) END
+  END
+RETURN found
+END Query;
+
+(* ---- Hosts ---- *)
+
+(* The colon before the port, or LEN(host) if there is none. *)
+PROCEDURE PortAt(host: STRING): INTEGER;
+VAR at: INTEGER;
+BEGIN at := LEN(host) - 1; WHILE (at >= 0) & (host[at] # ":") & (host[at] # "]") DO DEC(at) END; IF at >= 0 THEN IF host[at] = "]" THEN at := -1 END END; IF at < 0 THEN at := LEN(host) END
+RETURN at
+END PortAt;
+
+(* Whether the first count characters of host stand in hosts at start. Every request comes here, so nothing is copied. *)
+PROCEDURE Stands(host, hosts: STRING; start, count: INTEGER): BOOLEAN;
+VAR i: INTEGER;
+BEGIN WHILE (i < count) & (Small(host[i]) = Small(hosts[start + i])) DO INC(i) END
+RETURN i = count
+END Stands;
+
+(** Whether host is one of hosts, which has blanks between them. a.example:8080 allows only this port, and a.example any port.
+    A host without a port means port 80. Capitals make no difference. *)
+PROCEDURE IsAmong*(host, hosts: STRING): BOOLEAN;
+VAR start, stop, count, size, bare: INTEGER; found: BOOLEAN;
+BEGIN
+  size := LEN(host); bare := PortAt(host);
+  WHILE ~found & (bare > 0) & (start < LEN(hosts)) DO
+    stop := start; WHILE (stop < LEN(hosts)) & (hosts[stop] # " ") DO INC(stop) END; count := stop - start;
+    IF count = bare THEN found := Stands(host, hosts, start, bare)
+    ELSIF bare < size THEN found := (count = size) & Stands(host, hosts, start, size)
+    ELSE found := (count = size + 3) & Stands(host, hosts, start, size) & Stands(":80", hosts, stop - 3, 3) END;   (* LIMITS.md#fixed-by-the-standards *)
+    start := stop + 1
+  END
+RETURN found
+END IsAmong;
+
+(* ---- Origins ---- *)
+
+(* In small letters, and without the port that its scheme has anyway. *)
+PROCEDURE PlainOrigin(origin: STRING): STRING;
+VAR text, short: STRING; cut: INTEGER;
+BEGIN
+  text := Text.LowerASCII(origin);
+  IF Text.StartsWith(text, "http://") & Text.EndsWith(text, ":80") THEN cut := 3 ELSIF Text.StartsWith(text, "https://") & Text.EndsWith(text, ":443") THEN cut := 4 END;
+  IF cut > 0 THEN ASSERT(Text.Substr(text, 0, LEN(text) - cut, short)); text := short END
+RETURN text
+END PlainOrigin;
+
+(** Whether this can be the origin of a web page, as browsers send it in Origin: a scheme, a host, and a port if it is not the
+    usual one, with nothing after that, not even a slash. The word null, which a browser says when it does not tell, is none. *)
+PROCEDURE IsOrigin*(origin: STRING): BOOLEAN;
+VAR scheme, host: STRING; data: ARRAY 300 OF BYTE; i: INTEGER; good: BOOLEAN; ch: INTEGER;   (* LIMITS.md#room-for-a-host *)
+BEGIN
+  good := Text.Cut(origin, "://", scheme, host) & (LEN(scheme) > 0) & (LEN(host) > 0) & (LEN(host) <= LEN(data));
+  IF good THEN
+    scheme := Text.LowerASCII(scheme);
+    FOR i := 0 TO LEN(scheme) - 1 DO ch := ORD(scheme[i]); good := good & ((ch >= 97) & (ch <= 122) OR (i > 0) & ((ch >= 48) & (ch <= 57) OR (ch = 43) OR (ch = 45) OR (ch = 46))) END;
+    FOR i := 0 TO LEN(host) - 1 DO ch := ORD(host[i]); good := good & (ch < 128); data[i] := ch MOD 256 END;
+    good := good & Syntax.IsHost(data, LEN(host))
+  END
+RETURN good
+END IsOrigin;
+
+(** Whether origin is exactly one of origins, which has blanks between them: scheme, host and port. http://a.example is
+    neither https://a.example nor http://a.example:8080, but it is http://a.example:80. *)
+PROCEDURE IsOriginAmong*(origin, origins: STRING): BOOLEAN;
+VAR scan: Text.Scanner; item, plain: STRING; found: BOOLEAN;
+BEGIN
+  plain := PlainOrigin(origin);
+  IF IsOrigin(origin) & Text.Fields(origins, " ", scan) THEN WHILE ~found & Text.NextField(scan, item) DO found := PlainOrigin(item) = plain END END
+RETURN found
+END IsOriginAmong;
+
+(* ---- Dates ---- *)
+
+PROCEDURE Two(VAR line: ARRAY OF CHAR; at, value: INTEGER);
+BEGIN line[at] := CHR(48 + value DIV 10); line[at + 1] := CHR(48 + value MOD 10)
+END Two;
+
+(** Seconds since 1970 as a header such as Date has them: Sun, 06 Nov 1994 08:49:37 GMT. Empty outside the years 1970 to 9999. *)
+PROCEDURE FormatDate*(seconds: INTEGER): STRING;
+VAR days, era, year, day, month, rest, i: INTEGER; text, names, months: STRING; line: ARRAY 30 OF CHAR;   (* LIMITS.md#years-of-a-date *)
+BEGIN
+  IF (seconds >= 0) & (seconds < 253402300800) THEN   (* LIMITS.md#years-of-a-date *)
+    days := seconds DIV 86400; rest := seconds MOD 86400;
+    line := "---, 00 --- 0000 00:00:00 GMT"; names := "ThuFriSatSunMonTueWed"; months := "JanFebMarAprMayJunJulAugSepOctNovDec";
+    FOR i := 0 TO 2 DO line[i] := names[days MOD 7 * 3 + i] END;   (* LIMITS.md#years-of-a-date *)
+    (* Years that begin in March, in groups of 400. *)
+    INC(days, 719468); era := days DIV 146097; day := days MOD 146097;
+    year := (day - day DIV 1460 + day DIV 36524 - day DIV 146096) DIV 365; DEC(day, 365 * year + year DIV 4 - year DIV 100); INC(year, 400 * era);
+    month := (5 * day + 2) DIV 153; DEC(day, (153 * month + 2) DIV 5 - 1);
+    IF month < 10 THEN INC(month, 3) ELSE DEC(month, 9); INC(year) END;
+    FOR i := 0 TO 2 DO line[8 + i] := months[3 * month - 3 + i] END;   (* LIMITS.md#years-of-a-date *)
+    Two(line, 5, day); Two(line, 12, year DIV 100); Two(line, 14, year MOD 100); Two(line, 17, rest DIV 3600); Two(line, 20, rest DIV 60 MOD 60); Two(line, 23, rest MOD 60);
+    text := STR(line)
+  END
+RETURN text
+END FormatDate;
+
+(** A status of the client or the server in words. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  CASE status OF
+    Ok: text := "ok"
+  | InvalidUrl: text := "the host or the target is malformed"
+  | Unsupported: text := "HTTP has this, but the library does not support it"
+  | TooLarge: text := "over a limit"
+  | InvalidHeader: text := "a header has a name or a value that cannot be sent, or a name that is set by the library"
+  | OutcomeUnknown: text := "the request was sent and no answer came: the server may have acted on it or not"
+  | TimedOut: text := "the time was over"
+  | Lost: text := "the connection broke"
+  | Corrupt: text := "the other side does not follow HTTP"
+  | Closed: text := "the connection has ended"
+  | InvalidRange: text := "an argument is out of range"
+  | InvalidState: text := "this call does not fit here"
+  | NotEncrypted: text := "it would go on without protection: credentials over http, or a redirect from https to http"
+  | NoHost: text := "the name of the server has no address"
+  | NoConnection: text := "no server took the connection"
+  | NoMemory: text := "there is not enough memory"
+  | TooManyRedirects: text := "the server sent the request on more often than the options allow"
+  | CannotWrite: text := "the file could not be written or replaced"
+  | NotSaved: text := "the server answered with another code, so there is no file: see answer.code"
+  | PortTaken: text := "another program listens at this port, at 127.0.0.1 or at ::1"
+  | NotAllowed: text := "the system does not give this port to the program"
+  | HasRoom: text := "there is room for the next piece of an answer"
+  | Unfinished: text := "the last Write had not taken all, so the answer broke off"
+  | NoFile: text := "there is no such file, or it cannot be read"
+  | HostsUnreadable: text := "the file /etc/hosts exists but cannot be read, so no server was asked"
+  | NotTrusted: text := "the certificate does not prove that this is the server of the URL, so nothing was sent"
+  | NotSecure: text := "the connection could not be protected, so nothing was sent"
+  | OldProtocol: text := "the server has nothing newer than TLS 1.2, and this library speaks TLS 1.3"
+  | NoSystemRoots: text := "the file with the certificates that this system trusts was not found or cannot be read: install it, often the package ca-certificates. If only those in roots shall count, set trustSystem to FALSE"
+  ELSE text := "unknown status " + Text.FromInt(status) END
+RETURN text
+END Describe;
+END HTTP.Message.

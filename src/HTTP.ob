@@ -1,0 +1,252 @@
+(** Read requests and write answers of HTTP/1.1 byte by byte, with no heap, no socket and no clock. You own the bytes: hand
+    what arrives to Feed, and send what Pull or Drain gives.
+    For a whole server or client use HTTP.Server or HTTP.Client. For a connection without the socket use HTTP.ServerProtocol
+    or HTTP.ClientProtocol.
+    A Parser reads requests, an Answer reads answers under the same rules, and a Writer writes answers. The calls of a Writer
+    give IO.Ok, IO.WouldBlock or IO.End, or one of the constants here. A Parser takes about 69 KiB and an Answer as much, so
+    keep them in a global variable or in a record on the heap. *)
+MODULE HTTP;
+IMPORT Syntax := HTTP.Internal.Syntax, Bytes;
+
+CONST
+  (** All bytes were taken, and the message goes on: feed what arrives next. *)
+  NeedMore* = 32;
+  (** The head is complete, so its fields can be asked for. A body may follow. *)
+  Headers* = 33;
+  (** The range body has the next bytes of the body. *)
+  Body* = 34;
+  (** The message is complete. What was not consumed belongs to the next one. *)
+  Done* = 35;
+  (** Finish, FinishAnswer: the input ended where no message had begun. *)
+  End* = 36;
+  (** An argument is out of range. Nothing was changed. *)
+  InvalidRange* = 37;
+  (** The message breaks the rules of HTTP. It stays refused until Reset. AddHeader: the name or the value cannot be sent. *)
+  Malformed* = 38;
+  (** Over a limit: the head, what is written between the chunks of a body or after them, or the body. AddHeader: there is no
+      more room in the head. *)
+  TooLarge* = 39;
+  (** HTTP has this, but this library does not, such as a coding other than chunked. *)
+  Unsupported* = 40;
+  (** The input ended in the middle of a message. *)
+  Truncated* = 41;
+  (** Bytes that a Parser has room for, and so the most that LimitHead can allow. *)
+  MaxHead* = 65536;   (* LIMITS.md#head-that-comes *)
+  (** Bytes that the head of a request may have unless LimitHead says otherwise: the first line, the fields and the empty
+      line. *)
+  DefaultHead* = 16384;
+  (** A line has no limit of its own, only the head. *)
+  MaxLine* = MaxHead;
+  (** Bytes that a Writer has room for: the head of an answer, or one piece of its body. LIMITS.md says why so many. *)
+  MaxOut* = 8192;   (* LIMITS.md#head-that-leaves *)
+
+  HeadState = 0; FixedState = 1; SizeState = 2; DataState = 3; CRState = 4;
+  LFState = 5; TrailerState = 6; CompleteState = 7; ErrorState = 8; OpenState = 9;
+  HostName = 1; LengthName = 2; TransferName = 3; ConnectionName = 4;
+  CloseName = 5; ChunkedName = 6; OptionsName = 7; VersionName = 8;
+  TrailerName = 9; UpgradeName = 10; ExpectName = 11; TEName = 12; ConnectName = 13;
+  Stride = 8;                    (* one of so many fields has its place written down. The others are counted from there *)   (* LIMITS.md#head-that-comes *)
+  Marks = MaxHead DIV (4 * Stride); (* a field has 4 bytes at least, as in X: with its CRLF *)   (* LIMITS.md#head-that-comes *)
+  Word = 20;                     (* more than the longest name that means something here *)   (* LIMITS.md#head-that-comes *)
+
+TYPE
+  (* What a request and an answer have in common: where the head and the body end. The rules against smuggling act on
+     this record, so there is one set of them. *)
+  Frame = RECORD
+    used, first, state, error, refusal, limit, length, remaining, total: INTEGER;
+    most: INTEGER;               (* bytes in the head, in the trailers, and in extra *)
+    sawCR, host, hasLength, chunked, close, keep, ready, isAnswer, isOld, hasBlank: BOOLEAN;
+    fieldCount: INTEGER; marks: ARRAY 2 * Marks OF BYTE;   (* LIMITS.md#head-that-comes *)
+    (* The line before a chunk or a trailer, which is read without keeping it: where in it, the size so far, and the first
+       bytes of a name. extra counts what these lines have beside the sizes, in the whole message. *)
+    at, size, wordUsed, extra, trailerBytes: INTEGER; word: ARRAY Word OF BYTE
+  END;
+
+  (** Reads one request after the other. Call Reset before the first byte of each. The values that Method, Target and HeaderAt
+      give are ranges in the parser: Copy gets their bytes, until the next Reset. *)
+  Parser* = RECORD (Frame)
+    head: ARRAY MaxHead OF BYTE;
+    method, target, authority: Bytes.Range
+  END;
+
+(* Rewind the live intervals. No clearing pass over the backing arrays. *)
+PROCEDURE Rewind(VAR f: Frame; maxBody: INTEGER; isAnswer: BOOLEAN);
+BEGIN
+  f.used := 0; f.first := 0;
+  f.state := HeadState; f.error := 0; f.refusal := 0; f.limit := maxBody;
+  f.length := 0; f.remaining := 0; f.total := 0;
+  f.sawCR := FALSE; f.host := FALSE; f.hasLength := FALSE;
+  f.chunked := FALSE; f.close := FALSE; f.keep := FALSE; f.ready := FALSE;
+  f.isAnswer := isAnswer; f.isOld := FALSE; f.hasBlank := FALSE;
+  f.fieldCount := 0; f.at := 0; f.size := 0; f.wordUsed := 0; f.extra := 0; f.trailerBytes := 0
+END Rewind;
+
+(* A field begins at start. *)
+PROCEDURE Mark(VAR f: Frame; start: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  IF f.fieldCount MOD Stride = 0 THEN i := 2 * (f.fieldCount DIV Stride); f.marks[i] := start MOD 256; f.marks[i + 1] := start DIV 256 END;
+  INC(f.fieldCount)
+END Mark;
+
+(* The field with this index, which there is. Its line was checked, so it has a colon and a CR before the only LF. *)
+PROCEDURE Locate(f: Frame; head: ARRAY OF BYTE; index: INTEGER; VAR name, value: Bytes.Range);
+VAR i, k: INTEGER;
+BEGIN
+  k := 2 * (index DIV Stride); i := f.marks[k] + 256 * f.marks[k + 1];
+  FOR k := 1 TO index MOD Stride DO WHILE head[i] # 10 DO INC(i) END; INC(i) END;
+  name.start := i; WHILE head[i] # 58 DO INC(i) END; name.count := i - name.start; INC(i);
+  WHILE Syntax.White(head[i]) DO INC(i) END; value.start := i; WHILE head[i] # 13 DO INC(i) END;
+  WHILE (i > value.start) & Syntax.White(head[i - 1]) DO DEC(i) END; value.count := i - value.start
+END Locate;
+
+(** Begin a request whose body may have maxBody bytes. FALSE if maxBody is negative, and then nothing changes. The limit of
+    LimitHead stays. Bytes of a next request that Feed did not consume you feed again. *)
+PROCEDURE Reset*(VAR p: Parser; maxBody: INTEGER): BOOLEAN;
+BEGIN
+  IF p.most = 0 THEN p.most := DefaultHead END;
+  IF maxBody >= 0 THEN Rewind(p, maxBody, FALSE); p.authority.count := 0 END;
+  RETURN maxBody >= 0
+END Reset;
+
+(** From now on a head may have this many bytes, from 1 to MaxHead, with the first line and the empty one. FALSE if most is
+    outside of that. Reset keeps the limit. Call it before the first byte of a request. *)
+PROCEDURE LimitHead*(VAR p: Parser; most: INTEGER): BOOLEAN;
+VAR good: BOOLEAN;
+BEGIN
+  good := (most >= 1) & (most <= MaxHead); IF good THEN p.most := most END;
+  RETURN good
+END LimitHead;
+
+(* refusal is the status code that tells the client what was wrong, unless a closer one is known already. *)
+PROCEDURE Reject(VAR f: Frame; code: INTEGER);
+BEGIN
+  IF f.refusal # 0 THEN
+  ELSIF code = Unsupported THEN f.refusal := 501
+  ELSIF code # TooLarge THEN f.refusal := 400
+  ELSIF f.state # HeadState THEN f.refusal := 413
+  ELSIF f.first = 0 THEN f.refusal := 414
+  ELSE f.refusal := 431 END;
+  f.ready := FALSE; f.error := code; f.state := ErrorState
+END Reject;
+
+(* Keep one byte of a head. LineEnd says that the line from f.first is complete, with its CRLF. *)
+PROCEDURE HeadByte(VAR f: Frame; VAR head: ARRAY OF BYTE; ch: INTEGER; VAR lineEnd: BOOLEAN): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := NeedMore; lineEnd := FALSE;
+  IF f.used = f.most THEN code := TooLarge
+  ELSE
+    head[f.used] := ch; INC(f.used);
+    IF f.sawCR THEN
+      f.sawCR := FALSE;
+      IF ch # 10 THEN code := Malformed ELSE lineEnd := TRUE END
+    ELSIF ch = 13 THEN f.sawCR := TRUE
+    ELSIF (ch = 10) OR (ch = 0) THEN code := Malformed
+    END
+  END;
+  RETURN code
+END HeadByte;
+
+(* The head is complete and has a body that is framed by a length or by chunks, or none. *)
+PROCEDURE EnterBody(VAR f: Frame): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := Headers;
+  IF f.hasLength & (f.length > f.limit) THEN code := TooLarge; f.refusal := 413
+  ELSIF f.chunked THEN f.state := SizeState
+  ELSIF f.hasLength & (f.length > 0) THEN f.remaining := f.length; f.state := FixedState
+  ELSE f.state := CompleteState
+  END;
+  RETURN code
+END EnterBody;
+
+(* RFC 9112, 2.2: some clients send an empty line after a body, so one before a request is not looked at. Only one, so that nobody can
+   send them without end. *)
+PROCEDURE RequestByte(VAR p: Parser; ch: INTEGER): INTEGER;
+VAR code: INTEGER; lineEnd: BOOLEAN;
+BEGIN
+  code := HeadByte(p, p.head, ch, lineEnd);
+  IF lineEnd & (p.used = 2) & ~p.hasBlank THEN p.hasBlank := TRUE; p.used := 0
+  ELSIF lineEnd THEN
+    code := HeadLine(p, p.first, p.used - p.first - 2);
+    p.first := p.used;
+    IF code = Headers THEN code := EnterBody(p); p.ready := code = Headers END
+  END;
+  RETURN code
+END RequestByte;
+
+(* What is left of a message after its head. The body is borrowed from src. *)
+PROCEDURE FeedBody(VAR f: Frame; src: ARRAY OF BYTE; VAR pos: INTEGER; stop: INTEGER; VAR body: Bytes.Range): INTEGER;
+VAR code, n: INTEGER;
+BEGIN
+  code := NeedMore;
+  IF f.state = CompleteState THEN code := Done
+  ELSIF (f.state = FixedState) OR (f.state = OpenState) THEN
+    n := stop - pos;
+    IF (f.state = FixedState) & (n > f.remaining) THEN n := f.remaining END;
+    IF (f.state = OpenState) & (n > f.limit - f.total) THEN code := TooLarge
+    ELSIF n > 0 THEN
+      body.start := pos; body.count := n; INC(pos, n); INC(f.total, n); code := Body;
+      IF f.state = FixedState THEN DEC(f.remaining, n); IF f.remaining = 0 THEN f.state := CompleteState END END
+    END
+  ELSE code := Chunks(f, src, pos, stop, body)
+  END;
+  IF (code = Malformed) OR (code = TooLarge) OR (code = Unsupported) THEN Reject(f, code) END;
+  RETURN code
+END FeedBody;
+
+(** Read from src[start] on, at most count bytes, and give one event: NeedMore, Headers, Body or Done, or why the request is
+    refused: Malformed, TooLarge or Unsupported. consumed says how many bytes were taken. Call it again with the rest until
+    everything is consumed or the event is Done.
+    After Body, body is a range in src, so use those bytes before you reuse src. After Headers ask Method, Target and the
+    other fields. A refusal stays until Reset, and RefusalCode says what to answer. InvalidRange means that start and count do
+    not fit src. Bytes behind the end of the request are never taken. One empty line before a request is forgotten. *)
+PROCEDURE Feed*(VAR p: Parser; src: ARRAY OF BYTE; start, count: INTEGER;
+                VAR consumed: INTEGER; VAR body: Bytes.Range): INTEGER;
+VAR code, pos, stop: INTEGER;
+BEGIN
+  consumed := 0;
+  IF p.state = ErrorState THEN code := p.error
+  ELSIF ~Bytes.ValidRange(LEN(src), start, count) THEN code := InvalidRange
+  ELSE
+    pos := start; stop := start + count; code := NeedMore;
+    IF p.state = HeadState THEN
+      WHILE (pos < stop) & (code = NeedMore) DO
+        code := RequestByte(p, src[pos]); INC(pos)
+      END;
+      IF (code = Malformed) OR (code = TooLarge) OR (code = Unsupported) THEN Reject(p, code) END
+    ELSE code := FeedBody(p, src, pos, stop, body)
+    END;
+    consumed := pos - start
+  END;
+  RETURN code
+END Feed;
+
+(** Whether the whole request has been read, also if there was no byte left to feed for the event Done. *)
+PROCEDURE Complete*(p: Parser): BOOLEAN;
+BEGIN RETURN p.state = CompleteState END Complete;
+
+(* The transport has ended. *)
+PROCEDURE EndOfInput(VAR f: Frame): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF f.state = ErrorState THEN code := f.error
+  ELSIF f.state = CompleteState THEN code := Done
+  ELSIF f.state = OpenState THEN f.state := CompleteState; code := Done
+  ELSIF f.used = 0 THEN code := End
+  ELSE code := Truncated; Reject(f, code)
+  END;
+  RETURN code
+END EndOfInput;
+
+(** Call this when the client will send nothing more. Done if the request is complete, End if none has begun, Truncated if it
+    was cut off, or the reason why it was refused before. *)
+PROCEDURE Finish*(VAR p: Parser): INTEGER;
+BEGIN RETURN EndOfInput(p) END Finish;
+
+(** The code to answer with after Feed refused the request: 400, 413, 414, 431, 501 or 505. 0 if it did not. *)
+PROCEDURE RefusalCode*(p: Parser): INTEGER;
+BEGIN RETURN p.refusal END RefusalCode;
+
+END HTTP.

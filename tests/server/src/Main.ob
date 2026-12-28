@@ -1,0 +1,12 @@
+MODULE Main;
+(* HTTP.Server against raw clients in the same process, and against HTTP.Client in a second one. *)
+IMPORT Handles, Answers, Limits, Bodies, Opening, Judge, Process, Text;
+
+PROCEDURE main(): INTEGER;
+VAR arg: STRING; port, at: INTEGER;
+BEGIN
+  IF Process.ArgumentCount() = 1 THEN ASSERT(Process.Argument(0, arg) = Process.Ok); IF arg = "handles" THEN Handles.Run ELSE ASSERT(Text.ParseInt(arg, port, at) = 0); Judge.Work(port) END
+  ELSE Opening.Run; Judge.Run; Bodies.Run; Answers.Run; Limits.Run END
+RETURN 0
+END main;
+END Main.

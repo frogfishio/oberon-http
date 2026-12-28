@@ -1,0 +1,100 @@
+(* Servers that break off, are silent, never stop, or say nonsense. Each call ends, by its time or by a limit. Those that do not take what is
+   sent are in Upload.ob. *)
+MODULE Broken;
+IMPORT C := HTTP.Client, Kit, Peer, Text;
+
+CONST Pieces = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+VAR answer: C.Answer; quick: C.Options;
+
+(* One call to a server that says this after the request. *)
+PROCEDURE Says(reply: STRING): INTEGER;
+VAR c: C.Client; status: INTEGER;
+BEGIN
+  Peer.Accept; Peer.HearHead; Peer.Say(reply); Peer.HearAll; Peer.Go; ASSERT(C.Open(c, quick) = C.Ok); status := C.Get(c, Kit.base, answer); C.Close(c); Peer.Settle
+RETURN status
+END Says;
+
+(* The same with a server that sends a byte each millisecond, for longer than the call may last. *)
+PROCEDURE Drips(first, again: STRING): BOOLEAN;
+VAR c: C.Client; status: INTEGER; good: BOOLEAN;
+BEGIN
+  Peer.Accept; Peer.HearHead; Peer.Say(first); Peer.Pieces(1); Peer.Say(Kit.Many(again, 4000 DIV LEN(again))); Peer.HearAll; Peer.Go;
+  quick.timeoutMillis := 400; quick.leastRate := 5000; ASSERT(C.Open(c, quick) = C.Ok); quick.timeoutMillis := 5000; quick.leastRate := 1024; Kit.Begin; status := C.Get(c, Kit.base, answer); good := Kit.Took(390, 3500); C.Close(c); Peer.Settle
+RETURN good & (status = C.TimedOut) & Kit.Nothing(answer)
+END Drips;
+
+PROCEDURE Endless;
+BEGIN
+  ASSERT(Drips("", "HTTP/1.1 200 " + Kit.Many("a", 3987))); ASSERT(Drips(Kit.Fine, "X: 1\r\n")); ASSERT(Drips("", "HTTP/1.1 100 Continue\r\n\r\n" + Kit.Many("H", 3975))); ASSERT(Drips(Pieces, "1\r\nx\r\n")); ASSERT(Drips(Pieces + "0\r\n", "X: 1\r\n")); ASSERT(Drips(Kit.Fine + "Content-Length: 100000\r\n\r\n", "x")); ASSERT(Drips(Kit.Fine + "\r\n", "x"));
+  (* As fast as it can: a limit ends it. *)
+  ASSERT(Says(Kit.Fine + Kit.Many("X: 1\r\n", 20000)) = C.TooLarge); ASSERT(Kit.Nothing(answer)); ASSERT(Says(Kit.Fine + "X: " + Kit.Many("1", 200000)) = C.TooLarge); ASSERT(Says(Kit.Many("HTTP/1.1 102 Processing\r\n\r\n", 20000)) = C.TooLarge); ASSERT(Kit.Nothing(answer)); ASSERT(Says(Kit.Many("HTTP/1.1 102 Processing\r\n\r\n", 2000) + Kit.Page("200 OK", "", "done")) = C.Ok); ASSERT(Kit.Is(answer, 200, "done")); ASSERT(Says(Pieces + "0\r\n" + Kit.Many("X: 1\r\n", 20000)) = C.TooLarge); ASSERT(Says(Pieces + "1;" + Kit.Many("x", 100000)) = C.TooLarge);
+  (* maxBody counts what is decoded. *)
+  quick.maxBody := 1000; ASSERT(Says(Pieces + Kit.Many("1\r\nx\r\n", 1000) + "0\r\n\r\n") = C.Ok); ASSERT(LEN(answer.body) = 1000); ASSERT(Says(Pieces + Kit.Many("1\r\nx\r\n", 100000)) = C.TooLarge); ASSERT(Kit.Nothing(answer)); ASSERT(Says(Pieces + "FFFFFFFFFFFFFFF\r\n") = C.TooLarge); ASSERT(Says(Kit.Fine + "Content-Length: 1001\r\n\r\n") = C.TooLarge); ASSERT(Says(Kit.Fine + "\r\n" + Kit.Many("x", 1001)) = C.TooLarge); quick.maxBody := 8388608
+END Endless;
+
+PROCEDURE Nonsense;
+BEGIN
+  ASSERT(Says("SSH-2.0-x\r\n") = C.Corrupt); ASSERT(Says("HTTP/2 200 OK\r\n\r\n") = C.Corrupt); ASSERT(Says(Kit.Fine + "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") = C.Corrupt); ASSERT(Says("HTTP/1.1 101 Switching Protocols\r\n\r\n") = C.Corrupt); ASSERT(Says(Kit.Fine + "Transfer-Encoding: gzip, chunked\r\n\r\n") = C.Unsupported); ASSERT(Kit.Nothing(answer)); ASSERT(Says("HTTP/1.1 100 Continue\r\n\r\n" + Kit.Page("200 OK", "", "x")) = C.Ok); ASSERT(Kit.Is(answer, 200, "x"))
+END Nonsense;
+
+(* Breaks at each place, with and without a word. *)
+PROCEDURE Cuts;
+VAR place, count: INTEGER; reply, part: STRING; c: C.Client;
+BEGIN
+  reply := Kit.Fine + "Content-Length: 3\r\n\r\nabc"; count := LEN(reply); ASSERT(C.Open(c, quick) = C.Ok);
+  FOR place := 0 TO count BY 7 DO
+    ASSERT(Text.Substr(reply, 0, place, part)); Peer.Accept; Peer.HearHead; Peer.Say(part); Peer.Hang; Peer.Go; ASSERT(C.Get(c, Kit.base, answer) = C.Lost); ASSERT(Kit.Nothing(answer));
+    Peer.Accept; Peer.HearHead; Peer.Hear(1); Peer.Say(part); Peer.Hang; Peer.Go; count := C.Post(c, Kit.base, "a/b", BYTES("x"::bytes), answer); ASSERT((count = C.OutcomeUnknown) & (place < LEN(reply) - 3) OR (count = C.Lost) & (place >= LEN(reply) - 3)); ASSERT(Kit.Nothing(answer)); count := LEN(reply)
+  END;
+  C.Close(c)
+END Cuts;
+
+PROCEDURE Slow;
+VAR c: C.Client; options: C.Options; tries: INTEGER;
+BEGIN
+  options := quick; options.timeoutMillis := 300; ASSERT(C.Open(c, options) = C.Ok);
+  Peer.Accept; Peer.HearAll; Peer.Go; Kit.Begin; ASSERT(C.Get(c, Kit.base, answer) = C.TimedOut); ASSERT(Kit.Took(290, 3000)); ASSERT(Kit.Nothing(answer)); Peer.Settle;
+  (* One time for all of it, not one for each redirect. On a busy computer it may be over before the first one, so up to five attempts. *)
+  REPEAT Peer.Accept; Peer.HearHead; Peer.Pause(200); Peer.Say(Kit.Page("302 x", "Location: /\r\n", "")); Peer.HearHead; Peer.Pause(200); Peer.Say(Kit.Page("200 x", "", "")); Peer.Go; Kit.Begin; ASSERT(C.Get(c, Kit.base, answer) = C.TimedOut); ASSERT(Kit.Took(290, 2000)); Peer.Settle; INC(tries) UNTIL (answer.redirects = 1) OR (tries = 5);
+  ASSERT(answer.redirects = 1); C.Close(c)
+END Slow;
+
+(* A slow line. What moves steadily may take longer than the time for one call, but not longer than the longest one.
+   A busy computer may stand still for a second too, and that is no slow line. So up to five attempts: a client that gives up too early
+   does it each time. *)
+PROCEDURE Steady;
+VAR c: C.Client; options: C.Options; page: STRING; status, tries: INTEGER;
+
+  PROCEDURE Again(): BOOLEAN;
+  VAR again: BOOLEAN;
+  BEGIN INC(tries); again := (status # C.Ok) & (tries < 5); IF again THEN C.Close(c); Peer.Settle END
+  RETURN again
+  END Again;
+
+  (* size bytes in each millisecond. *)
+  PROCEDURE Slowly(text: STRING; size: INTEGER);
+  BEGIN Peer.Accept; Peer.HearHead; Peer.Pieces(size); Peer.Say(text); Peer.Pieces(0); Peer.HearAll; Peer.Go; Kit.Begin; status := C.Get(c, Kit.base, answer)
+  END Slowly;
+
+BEGIN
+  options := quick; options.timeoutMillis := 1000; options.leastRate := 1000; page := Kit.Page("200 OK", "", Kit.Many("0123456789", 30000));
+  REPEAT ASSERT(C.Open(c, options) = C.Ok); Slowly(page, 100) UNTIL ~Again();
+  ASSERT(Kit.Gave(status, C.Ok)); ASSERT(Kit.Took(2900, 60000)); ASSERT(LEN(answer.body) = 300000); C.Close(c); Peer.Settle;
+  (* Chunks with hardly anything in them. So slowly that the limit for what stands beside their sizes is more than two seconds away. *)
+  ASSERT(C.Open(c, options) = C.Ok); Slowly(Pieces + Kit.Many("1;" + Kit.Many("x", 1000) + "\r\nx\r\n", 600), 27);
+  ASSERT(Kit.Gave(status, C.TimedOut));  (* chunks *)
+  ASSERT(Kit.Took(990, 5000)); C.Close(c); Peer.Settle;
+  (* Answers that say "still at work", 27 bytes in each millisecond. They would go on for more than two seconds, and give no time. *)
+  ASSERT(C.Open(c, options) = C.Ok); Slowly(Kit.Many("HTTP/1.1 102 Processing\r\n\r\n", 2500), 27);
+  ASSERT(Kit.Gave(status, C.TimedOut));  (* 102 *)
+  ASSERT(Kit.Took(990, 6000)); C.Close(c); Peer.Settle;
+  (* The longest time ends it although enough moves. *)
+  options.timeoutMillis := 1900; options.longestMillis := 2000; ASSERT(C.Open(c, options) = C.Ok); Slowly(page, 100); ASSERT(status = C.TimedOut); ASSERT(Kit.Took(1990, 5000)); ASSERT(Kit.Nothing(answer)); C.Close(c); Peer.Settle;
+  options.timeoutMillis := 60000; options.longestMillis := 300; ASSERT(C.Open(c, options) = C.Ok); Peer.Accept; Peer.HearAll; Peer.Go; Kit.Begin; ASSERT(C.Get(c, Kit.base, answer) = C.TimedOut); ASSERT(Kit.Took(290, 5000)); C.Close(c); Peer.Settle
+END Steady;
+
+PROCEDURE Run*;
+BEGIN quick := Kit.options; Steady; Endless; Nonsense; Cuts; Slow
+END Run;
+END Broken.

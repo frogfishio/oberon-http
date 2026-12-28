@@ -1,0 +1,56 @@
+MODULE Main;
+IMPORT H := HTTP, IO, B := IO.Buffered, Bytes;
+
+PROCEDURE Large(chunked: BOOLEAN);
+VAR w: H.Writer; src: ARRAY 17000 OF BYTE; buf: ARRAY 7 OF BYTE; queue: B.Buffer;
+    part: Bytes.Range; i, j, pos, accepted, sent, n, size, block, before: INTEGER;
+    prefix: ARRAY 8 OF CHAR;
+BEGIN
+  B.Init(queue, buf);
+  FOR i := 0 TO LEN(src) - 1 DO src[i] := i MOD 251 END;
+  IF chunked THEN ASSERT(H.StartChunked(w, 200, FALSE) = IO.Ok)
+  ELSE ASSERT(H.StartFixed(w, 200, LEN(src), FALSE) = IO.Ok) END;
+  ASSERT(H.EndHeaders(w) = IO.Ok);
+  WHILE H.Pending(w) > 0 DO ASSERT(H.Pull(w, buf, 0, 7, n) = IO.Ok) END;
+  WHILE pos < LEN(src) DO
+    ASSERT(H.Write(w, src, pos, LEN(src) - pos, accepted) = IO.Ok);
+    ASSERT(accepted > 0);
+    size := accepted;
+    IF chunked THEN
+      IF block < 2 THEN ASSERT(accepted = 8184); prefix := "1ff8\r\n"; INC(size, 8)
+      ELSE ASSERT(accepted = 632); prefix := "278\r\n"; INC(size, 7)
+      END
+    END;
+    ASSERT(H.Pending(w) = size); sent := 0;
+    WHILE (H.Pending(w) > 0) OR (B.Pending(queue) > 0) DO
+      IF H.Pending(w) > 0 THEN
+        ASSERT(H.Drain(w, queue, buf, n) = IO.Ok);
+        IF B.Available(queue) = 0 THEN
+          before := H.Pending(w);
+          ASSERT(H.Drain(w, queue, buf, n) = IO.WouldBlock);
+          ASSERT((n = 0) & (H.Pending(w) = before))
+        END
+      END;
+      ASSERT(B.Readable(queue, part) = IO.Ok);
+      j := sent - (size - accepted - 2);
+      IF ~chunked THEN ASSERT(buf[part.start] = src[pos + sent])
+      ELSIF j < 0 THEN ASSERT(buf[part.start] = ORD(prefix[sent]))
+      ELSIF j < accepted THEN ASSERT(buf[part.start] = src[pos + j])
+      ELSIF j = accepted THEN ASSERT(buf[part.start] = 13)
+      ELSE ASSERT(buf[part.start] = 10)
+      END;
+      ASSERT(B.Consume(queue, 1)); INC(sent)
+    END;
+    ASSERT(sent = size); INC(pos, accepted); INC(block)
+  END;
+  ASSERT(block = 3); ASSERT(H.EndResponse(w) = IO.Ok);
+  IF chunked THEN
+    ASSERT(H.Pull(w, buf, 0, 7, n) = IO.Ok); ASSERT(n = 5);
+    ASSERT((buf[0] = 48) & (buf[1] = 13) & (buf[2] = 10) & (buf[3] = 13) & (buf[4] = 10))
+  END;
+  ASSERT(H.Sent(w))
+END Large;
+
+PROCEDURE main*(): INTEGER;
+BEGIN Large(FALSE); Large(TRUE); RETURN 0 END main;
+END Main.

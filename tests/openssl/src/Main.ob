@@ -1,0 +1,99 @@
+MODULE Main;
+(* HTTP.Client over https against `openssl s_server` on this computer, which knows nothing of this library. judge.sh starts
+   it, with two words: a folder that may be written, as a whole path, and openssl.
+
+   A root signs an authority, and that one signs the certificates of the server. The client knows the root alone. *)
+IMPORT C := HTTP.Client, P := Process.Children, Process, Certificates := TLS.Certificates, Files := IO.Files, Dirs := IO.Directories, TCP := Net.TCP, IP := Net.IP, Console := IO.Console, IO, Text;
+
+CONST Wide = "20200101000000Z"; Late = "20491231000000Z";
+
+VAR work, big: STRING; answer: C.Answer; roots, others: Certificates.List; server: P.Child; port: INTEGER;
+
+PROCEDURE Word(i: INTEGER): STRING;
+VAR word: STRING;
+BEGIN ASSERT(Process.Argument(i, word) = Process.Ok)
+RETURN word
+END Word;
+
+PROCEDURE Put(name, text: STRING);
+VAR report: Files.Report;
+BEGIN ASSERT(Files.WriteText(work + name, text, report) = IO.Ok)
+END Put;
+
+(* It runs in the folder, because s_server serves the files of the folder that it runs in. A word with @ before it is a file there. *)
+PROCEDURE Start(VAR child: P.Child; line: STRING);
+VAR args: ARRAY 40 OF STRING; scan: Text.Scanner; word: STRING; n: INTEGER;
+BEGIN
+  args[0] := "-c"; args[1] := "cd \"$0\" && exec \"$@\""; args[2] := work; args[3] := Word(1); n := 4; ASSERT(Text.Fields(line, " ", scan));
+  WHILE Text.NextField(scan, word) DO IF Text.StartsWith(word, "@") THEN ASSERT(Text.Substr(word, 1, LEN(word) - 1, args[n])); args[n] := work + "/" + args[n] ELSE args[n] := word END; IF word # "" THEN INC(n) END END;
+  ASSERT(P.Start(child, "/bin/sh", args, n) = P.Ok)
+END Start;
+
+PROCEDURE Do(line: STRING);
+VAR child: P.Child; outcome: P.Outcome;
+BEGIN Start(child, line); ASSERT(P.Wait(child, 60000, outcome) = P.Ok); ASSERT(P.Succeeded(outcome))
+END Do;
+
+(* name.pem, signed by issuer, or by itself. *)
+PROCEDURE Issue(name, issuer, kind, extensions, from, until: STRING);
+VAR line: STRING;
+BEGIN
+  Do("genpkey -out @" + name + ".key -algorithm " + kind); Do("req -new -config @ca.cnf -key @" + name + ".key -out @" + name + ".csr -subj /CN=" + name); Put("/" + name + ".ext", extensions);
+  line := "ca -batch -notext -rand_serial -config @ca.cnf -in @" + name + ".csr -out @" + name + ".pem -extfile @" + name + ".ext -startdate " + from + " -enddate " + until;
+  IF issuer = name THEN line := line + " -selfsign -keyfile @" + name + ".key" ELSE line := line + " -cert @" + issuer + ".pem -keyfile @" + issuer + ".key" END; Do(line)
+END Issue;
+
+PROCEDURE Make;
+CONST Authority = "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\nsubjectKeyIdentifier=hash\n"; Leaf = "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName="; Here = "DNS:localhost,IP:127.0.0.1\n"; Curve = "EC -pkeyopt ec_paramgen_curve:P-256";
+BEGIN
+  Put("/ca.cnf", "[ca]\ndefault_ca=c\n[c]\ndatabase=" + work + "/index\nserial=" + work + "/serial\nnew_certs_dir=" + work + "\ndefault_md=sha256\npolicy=p\nunique_subject=no\n[p]\ncommonName=supplied\n[req]\ndistinguished_name=d\n[d]\n"); Put("/index", "");
+  Issue("root", "root", "RSA -pkeyopt rsa_keygen_bits:2048", Authority, Wide, Late); Issue("other", "other", Curve, Authority, Wide, Late); Issue("middle", "root", Curve, Authority, Wide, Late);
+  Issue("curve", "middle", Curve, Leaf + Here, Wide, Late); Issue("rsa", "middle", "RSA -pkeyopt rsa_keygen_bits:2048", Leaf + Here, Wide, Late);
+  Issue("expired", "middle", Curve, Leaf + Here, Wide, "20210101000000Z"); Issue("strange", "middle", Curve, Leaf + "DNS:tide.example,IP:192.0.2.7\n", Wide, Late)
+END Make;
+
+PROCEDURE FreePort(): INTEGER;
+VAR listener: TCP.Listener; address: IP.Address; endpoint: IP.Endpoint; port: INTEGER;
+BEGIN ASSERT(IP.Parse("127.0.0.1", address)); ASSERT(IP.MakeEndpoint(address, 0, endpoint)); ASSERT(TCP.Listen(listener, endpoint, 1) = IO.Ok); ASSERT(TCP.Port(listener, port) = IO.Ok); ASSERT(TCP.CloseListener(listener) = IO.Ok)
+RETURN port
+END FreePort;
+
+(* Get a page from a server with this certificate. It serves the files of its folder, and ends each answer with the connection. *)
+PROCEDURE Ask(name, more, host, page: STRING; trusted: Certificates.List): INTEGER;
+VAR c: C.Client; options: C.Options; status, tries: INTEGER; outcome: P.Outcome; pause: P.Child; args: ARRAY 1 OF STRING;
+BEGIN
+  port := FreePort(); Start(server, "s_server -accept 127.0.0.1:" + Text.FromInt(port) + " -cert @" + name + ".pem -key @" + name + ".key " + more + " -alpn http/1.1 -quiet -WWW");
+  C.Defaults(options); options.roots := trusted; options.trustSystem := FALSE; ASSERT(C.Open(c, options) = C.Ok); args[0] := "0.1";
+  REPEAT status := C.Get(c, "https://" + host + ":" + Text.FromInt(port) + page, answer); INC(tries); IF status = C.NoConnection THEN ASSERT(P.Start(pause, "/bin/sleep", args, 1) = P.Ok); ASSERT(P.Wait(pause, 10000, outcome) = P.Ok) END UNTIL (status # C.NoConnection) OR (tries = 100);
+  C.Close(c); ASSERT(P.Kill(server) = P.Ok); ASSERT(P.Wait(server, 10000, outcome) = P.Ok);
+  ASSERT(Console.PrintLine(name + " " + host + ": " + Text.FromInt(status) + " " + answer.why) = IO.Ok)
+RETURN status
+END Ask;
+
+PROCEDURE Is(body: STRING): BOOLEAN;
+VAR text: STRING; at: INTEGER;
+BEGIN ASSERT(Text.Decode(answer.body, text, at) = 0)
+RETURN (answer.code = 200) & (text = body) & ~answer.mayBeCut
+END Is;
+
+PROCEDURE Check;
+CONST Chain = "-cert_chain @middle.pem";
+BEGIN
+  ASSERT(Ask("curve", Chain, "127.0.0.1", "/big.txt", roots) = C.Ok); ASSERT(Is(big)); ASSERT(Ask("rsa", Chain, "localhost", "/small.txt", roots) = C.Ok); ASSERT(Is("tide\n"));
+  ASSERT(Ask("strange", Chain, "127.0.0.1", "/small.txt", roots) = C.NotTrusted); ASSERT(answer.trust = Certificates.WrongHost); ASSERT(Ask("strange", Chain, "localhost", "/small.txt", roots) = C.NotTrusted); ASSERT(answer.trust = Certificates.WrongHost);
+  ASSERT(Ask("expired", Chain, "localhost", "/small.txt", roots) = C.NotTrusted); ASSERT(answer.trust = Certificates.Expired);
+  ASSERT(Ask("curve", Chain, "localhost", "/small.txt", others) = C.NotTrusted); ASSERT(answer.trust = Certificates.UnknownIssuer);
+  (* A server that forgets to send the authority between, as many do. *)
+  ASSERT(Ask("curve", "", "localhost", "/small.txt", roots) = C.NotTrusted); ASSERT(answer.trust = Certificates.UnknownIssuer);
+  ASSERT(Ask("curve", Chain + " -tls1_2", "localhost", "/small.txt", roots) = C.OldProtocol)
+END Check;
+
+PROCEDURE main(): INTEGER;
+VAR why, errorAt: INTEGER;
+BEGIN
+  ASSERT(Process.ArgumentCount() = 2); work := Word(0); ASSERT(Dirs.Ensure(work, why) = IO.Ok); Make; ASSERT(Text.Repeat("0123456789abcde\n", 175000, big)); Put("/big.txt", big); Put("/small.txt", "tide\n");
+  ASSERT(Certificates.LoadFile(work + "/root.pem", roots, errorAt) = Certificates.Ok); ASSERT(Certificates.LoadFile(work + "/other.pem", others, errorAt) = Certificates.Ok);
+  Check; ASSERT(Console.PrintLine("OpenSSL and HTTP.Client agree") = IO.Ok)
+RETURN 0
+END main;
+END Main.

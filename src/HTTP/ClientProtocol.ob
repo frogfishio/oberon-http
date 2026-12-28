@@ -1,0 +1,288 @@
+(** The client's side of an HTTP/1.1 connection, without the connection: bytes in, bytes out. HTTP.Client moves them over TCP,
+    and anything else that carries bytes in order could do the same. Nothing here waits, and nothing here knows an address or
+    the time.
+    Write what Output gives and say so with Sent. Hand in what arrives with Feed. Step says what comes next. Bytes that no
+    request asked for end the connection, so that no answer is ever taken for that of another request. The statuses are those
+    of HTTP.Message. *)
+MODULE HTTP.ClientProtocol;
+IMPORT HTTP, Syntax := HTTP.Internal.Syntax, Flat := HTTP.Internal.Flat, M := HTTP.Message, Managed := Bytes.Managed, Bytes, Text;
+
+CONST
+  (** Done. For the statuses in general see HTTP.Message. *)
+  Ok* = M.Ok;
+  (** From Ask: host or target is malformed. *)
+  InvalidUrl* = M.InvalidUrl;
+  (** The method CONNECT, or an answer that asks for something this library does not do, such as 101. *)
+  Unsupported* = M.Unsupported;
+  (** Over a limit: the head of the answer, or its body over maxBody. *)
+  TooLarge* = M.TooLarge;
+  (** From Ask: a header cannot be sent. See HTTP.Message.Add. *)
+  InvalidHeader* = M.InvalidHeader;
+  (** The request has left, and no whole answer came. It was not GET or HEAD, so the server may have acted on it. *)
+  OutcomeUnknown* = M.OutcomeUnknown;
+  (** For Stop: the time is over. *)
+  TimedOut* = M.TimedOut;
+  (** The connection broke. Also for Stop. *)
+  Lost* = M.Lost;
+  (** The server does not follow HTTP. The connection is over. *)
+  Corrupt* = M.Corrupt;
+  (** An argument makes no sense. *)
+  InvalidRange* = M.InvalidRange;
+  (** This call does not fit what Step says. *)
+  InvalidState* = M.InvalidState;
+
+  (* What Step gives. *)
+  (** Nothing is going on: call Ask. *)
+  Ready* = 0;
+  (** Output has bytes to send. Feed what arrives meanwhile. *)
+  Sending* = 1;
+  (** For the answer: call Feed. *)
+  Waiting* = 2;
+  (** The connection is of no more use: close it. *)
+  Over* = 4;
+
+TYPE
+  (** A request for Ask. method is in capitals, such as GET. host is as in a URL: localhost:8080 or [::1]. target is the path
+      and the query, escaped: /a%20b?day=1. headers come from HTTP.Message.Add. body may be empty. maxBody is the number of
+      bytes that the body of the answer may have. *)
+  Request* = RECORD
+    method*: STRING;
+    host*: STRING;
+    target*: STRING;
+    headers*: M.Headers;
+    body*: BYTES;
+    maxBody*: INTEGER
+  END;
+
+  (** The state of one connection. Open begins it. It holds no socket and needs no closing. *)
+  Session* = RECORD
+    isOpen, over, asking, isSafe, hasAnswer, heard, mayRepeat: BOOLEAN;
+    status, asked, gone: INTEGER;
+    came, interim: INTEGER;                              (* bytes of this head, and of all heads of answers below 200 before it *)
+    out: ARRAY 2 OF BYTES; outAt, outPart: INTEGER;      (* the head and the body of the request *)   (* LIMITS.md#layout-in-memory *)
+    answer: HTTP.Answer; maxBody: INTEGER; toHead: BOOLEAN
+  END;
+
+PROCEDURE AllSent(s: Session): BOOLEAN;
+RETURN s.outPart = LEN(s.out)
+END AllSent;
+
+(* To the next byte that is to be sent. *)
+PROCEDURE Settle(VAR s: Session);
+VAR none: BYTES;
+BEGIN WHILE ~AllSent(s) & (s.outAt = LEN(s.out[s.outPart])) DO s.out[s.outPart] := none; s.outAt := 0; INC(s.outPart) END
+END Settle;
+
+PROCEDURE Forget(VAR s: Session);
+VAR none: BYTES;
+BEGIN s.out[0] := none; s.out[1] := none; s.outAt := 0; s.outPart := LEN(s.out)
+END Forget;
+
+(** Begin a new connection. *)
+PROCEDURE Open*(VAR s: Session);
+BEGIN
+  s.isOpen := TRUE; s.over := FALSE; s.asking := FALSE; s.isSafe := FALSE; s.hasAnswer := FALSE; s.heard := FALSE; s.mayRepeat := FALSE;
+  s.status := Ok; s.asked := 0; s.came := 0; s.interim := 0; s.gone := 0; Forget(s); ASSERT(HTTP.ResetAnswer(s.answer, 0, FALSE))
+END Open;
+
+(** What to do now: Ready, Sending, Waiting or Over. *)
+PROCEDURE Step*(s: Session): INTEGER;
+VAR step: INTEGER;
+BEGIN IF s.over OR ~s.isOpen THEN step := Over ELSIF ~s.asking THEN step := Ready ELSIF AllSent(s) THEN step := Waiting ELSE step := Sending END
+RETURN step
+END Step;
+
+(* ---- Asking ---- *)
+
+PROCEDURE CheckHost(host: STRING): BOOLEAN;
+VAR data: ARRAY 300 OF BYTE; i: INTEGER; good: BOOLEAN;   (* LIMITS.md#room-for-a-host *)
+BEGIN
+  good := LEN(host) <= LEN(data);
+  IF good THEN FOR i := 0 TO LEN(host) - 1 DO good := good & (ORD(host[i]) < 127); IF good THEN data[i] := ORD(host[i]) END END; good := good & Syntax.IsHost(data, LEN(host)) END
+RETURN good
+END CheckHost;
+
+PROCEDURE CheckTarget(target, method: STRING): INTEGER;
+VAR data: ARRAY HTTP.MaxHead OF BYTE; i, status: INTEGER; good: BOOLEAN;
+BEGIN
+  IF LEN(target) > LEN(data) THEN status := TooLarge
+  ELSE
+    good := TRUE; FOR i := 0 TO LEN(target) - 1 DO good := good & (ORD(target[i]) < 127); IF good THEN data[i] := ORD(target[i]) END END;
+    IF ~(good & (Syntax.IsTarget(data, LEN(target)) OR (target = "*") & (method = "OPTIONS"))) THEN status := InvalidUrl END
+  END
+RETURN status
+END CheckTarget;
+
+PROCEDURE CheckMethod(method: STRING): INTEGER;
+VAR i, status: INTEGER;
+BEGIN
+  IF LEN(method) = 0 THEN status := InvalidRange ELSIF method = "CONNECT" THEN status := Unsupported END;
+  FOR i := 0 TO LEN(method) - 1 DO IF ~Syntax.IsNameByte(ORD(method[i])) THEN status := InvalidRange END END
+RETURN status
+END CheckMethod;
+
+(** Whether the request can go out, without sending it: Ok, InvalidRange, Unsupported, or InvalidUrl for the host or the
+    target. Nothing in it can end a line or begin another request. Ask checks too. *)
+PROCEDURE Check*(request: Request): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := CheckMethod(request.method);
+  IF request.maxBody < 0 THEN status := InvalidRange
+  ELSIF status # Ok THEN
+  ELSIF ~CheckHost(request.host) THEN status := InvalidUrl
+  ELSE status := CheckTarget(request.target, request.method) END
+RETURN status
+END Check;
+
+(** Begin a request, when Step is Ready. Ok, InvalidState, or a result of Check, and then nothing was begun. Send what Output
+    gives. *)
+PROCEDURE Ask*(VAR s: Session; request: Request): INTEGER;
+VAR status, i: INTEGER; head, name, value: STRING;
+BEGIN
+  IF Step(s) # Ready THEN status := InvalidState ELSE status := Check(request) END;
+  IF status = Ok THEN
+    head := request.method + " " + request.target + " HTTP/1.1\r\nHost: " + request.host + "\r\n";
+    WHILE M.Get(request.headers, i, name, value) DO head := head + (name + ": " + value + "\r\n"); INC(i) END;   (* the brackets let head grow in place *)
+    IF (LEN(request.body) > 0) OR (request.method = "POST") OR (request.method = "PUT") OR (request.method = "PATCH") THEN head := head + "Content-Length: " + Text.FromInt(LEN(request.body)) + "\r\n" END;
+    s.out[0] := Flat.Encoded(head + "\r\n"); s.out[1] := request.body; s.outAt := 0; s.outPart := 0; Settle(s);
+    s.maxBody := request.maxBody; s.toHead := request.method = "HEAD"; s.isSafe := (request.method = "GET") OR s.toHead;
+    s.asking := TRUE; s.hasAnswer := FALSE; s.heard := FALSE; s.mayRepeat := FALSE; s.status := Ok; s.came := 0; s.interim := 0; s.gone := 0; INC(s.asked);
+    ASSERT(HTTP.ResetAnswer(s.answer, s.maxBody, s.toHead))
+  END
+RETURN status
+END Ask;
+
+(** The next bytes to send, as many as data has room for, and their number in count. The same come again until Sent says that
+    they are gone. *)
+PROCEDURE Output*(s: Session; VAR data: ARRAY OF BYTE; VAR count: INTEGER);
+VAR part: Bytes.Range;
+BEGIN
+  count := 0;
+  IF Step(s) = Sending THEN
+    count := LEN(s.out[s.outPart]) - s.outAt; IF count > LEN(data) THEN count := LEN(data) END;
+    part.start := s.outAt; part.count := count; ASSERT(Managed.CopyFrom(s.out[s.outPart], part, data, 0))
+  END
+END Output;
+
+(** Say that the connection has taken the first count bytes of Output. count must not be larger than what Output gave. *)
+PROCEDURE Sent*(VAR s: Session; count: INTEGER);
+BEGIN
+  IF Step(s) = Sending THEN ASSERT((count >= 0) & (count <= LEN(s.out[s.outPart]) - s.outAt)); INC(s.outAt, count); INC(s.gone, count); Settle(s)
+  ELSE ASSERT(count = 0) END
+END Sent;
+
+(* ---- The end of a request ---- *)
+
+(* The server may have closed a kept connection just before this request came. Only then is it right to send it again on a
+   new one, and only if it does nothing but read. *)
+PROCEDURE Finish(VAR s: Session; status: INTEGER);
+BEGIN
+  IF s.asking THEN
+    (* Without an answer nobody knows what a request did that has begun to leave, unless it only reads. *)
+    IF ~s.hasAnswer & ~s.isSafe & (s.gone > 0) THEN s.status := OutcomeUnknown ELSE s.status := status END;
+    s.mayRepeat := (status = Lost) & ~s.heard & s.isSafe & (s.asked > 1); s.asking := FALSE
+  END;
+  s.over := TRUE; Forget(s)
+END Finish;
+
+PROCEDURE Complete(VAR s: Session);
+BEGIN
+  s.asking := FALSE; s.status := Ok;
+  (* An answer before the end of the request: the rest of it stays here, so the connection is of no more use. *)
+  IF ~AllSent(s) OR ~HTTP.AnswerKeepAlive(s.answer) THEN s.over := TRUE; Forget(s) END
+END Complete;
+
+(** Say that the connection is of no more use. reason is TimedOut or Lost, and becomes the Status of the request, or
+    OutcomeUnknown if the server may have acted on it. *)
+PROCEDURE Stop*(VAR s: Session; reason: INTEGER);
+BEGIN IF ~s.over THEN Finish(s, reason) END
+END Stop;
+
+(** Say that the server will send nothing more. That completes an answer whose body ends with the connection. *)
+PROCEDURE Ended*(VAR s: Session);
+BEGIN
+  IF ~s.over THEN
+    IF ~s.asking THEN s.over := TRUE
+    ELSIF s.hasAnswer & (HTTP.FinishAnswer(s.answer) = HTTP.Done) THEN Complete(s); s.over := TRUE
+    ELSE Finish(s, Lost) END
+  END
+END Ended;
+
+(* ---- The answer ---- *)
+
+(* Any number of answers below 200 may come before the real one, but a server could send them without end. So their heads together have the
+   room of one head. *)
+PROCEDURE Head(VAR s: Session);
+VAR code: INTEGER;
+BEGIN
+  code := HTTP.AnswerCode(s.answer); INC(s.interim, s.came); s.came := 0;
+  IF code >= 200 THEN s.hasAnswer := TRUE; IF HTTP.AnswerComplete(s.answer) THEN Complete(s) END   (* LIMITS.md#fixed-by-the-standards *)
+  ELSIF code = 101 THEN
+    (* Nobody asked for another protocol. *)
+    Finish(s, Corrupt)
+  ELSIF s.interim > HTTP.MaxAnswerHead THEN Finish(s, TooLarge)
+  ELSE ASSERT(HTTP.ResetAnswer(s.answer, s.maxBody, s.toHead)) END
+END Head;
+
+(** Hand in count bytes that have arrived, from data[start] on. used says how many of them it took, and body which of them
+    belong to the body of the answer. Call it again for the rest, until used is count. start and count must fit data. *)
+PROCEDURE Feed*(VAR s: Session; data: ARRAY OF BYTE; start, count: INTEGER; VAR used: INTEGER; VAR body: Bytes.Range);
+VAR event: INTEGER;
+BEGIN
+  ASSERT(Bytes.ValidRange(LEN(data), start, count)); used := 0; body.start := start; body.count := 0;
+  IF count > 0 THEN
+    IF s.over OR ~s.isOpen THEN used := count
+    ELSIF ~s.asking OR (s.gone = 0) THEN used := count; Finish(s, Corrupt)
+    ELSE
+      s.heard := TRUE; event := HTTP.FeedAnswer(s.answer, data, start, count, used, body); IF ~s.hasAnswer THEN INC(s.came, used) END;
+      IF event = HTTP.Headers THEN Head(s)
+      ELSIF (event = HTTP.Body) OR (event = HTTP.Done) THEN IF HTTP.AnswerComplete(s.answer) THEN Complete(s) END
+      ELSIF event = HTTP.TooLarge THEN s.hasAnswer := s.hasAnswer OR HTTP.AnswerHeadComplete(s.answer); Finish(s, TooLarge)
+      ELSIF event = HTTP.Unsupported THEN Finish(s, Unsupported)
+      ELSIF event = HTTP.Malformed THEN Finish(s, Corrupt) END;
+      IF s.over THEN used := count END
+    END
+  END
+END Feed;
+
+(** Whether a request is under way and its answer is not complete. *)
+PROCEDURE IsAsking*(s: Session): BOOLEAN;
+RETURN s.asking
+END IsAsking;
+
+(** What became of the last request, as soon as IsAsking is FALSE: Ok if the answer is complete. *)
+PROCEDURE Status*(s: Session): INTEGER;
+RETURN s.status
+END Status;
+
+(** Whether the head of the answer is here. Its body may follow. *)
+PROCEDURE HasAnswer*(s: Session): BOOLEAN;
+RETURN s.hasAnswer
+END HasAnswer;
+
+(** The code, the headers and mayBeCut of the answer, without the body, which Feed gives. Ok, or InvalidState if there is no
+    head yet, and then answer is unchanged. *)
+PROCEDURE GetAnswer*(s: Session; VAR answer: M.Answer): INTEGER;
+VAR status: INTEGER;
+BEGIN IF s.hasAnswer THEN M.FromAnswer(s.answer, answer) ELSE status := InvalidState END
+RETURN status
+END GetAnswer;
+
+(** The bytes of the first header with this name as they came, because the text in GetAnswer does not tell in which encoding
+    they were. FALSE if there is none. *)
+PROCEDURE RawHeader*(s: Session; name: STRING; VAR value: BYTES): BOOLEAN;
+VAR block: ARRAY HTTP.MaxAnswerHead OF BYTE; label: STRING; left, right: Bytes.Range; i, at: INTEGER; found: BOOLEAN;
+BEGIN
+  WHILE s.hasAnswer & ~found & HTTP.AnswerField(s.answer, i, left, right) DO
+    ASSERT(HTTP.CopyAnswer(s.answer, left, block, left.start)); INC(i);
+    found := (Text.DecodeField(block, left, label, at) = 0) & Text.EqualFoldASCII(label, name)
+  END;
+  IF found THEN ASSERT(HTTP.CopyAnswer(s.answer, right, block, right.start)); ASSERT(Managed.FreezeRange(block, right.start + right.count, right, value) = Managed.Ok) END
+RETURN found
+END RawHeader;
+
+(** Whether the request, a GET or HEAD, came too late for a kept connection, so that it may be sent again on a new one, once. *)
+PROCEDURE MayRepeat*(s: Session): BOOLEAN;
+RETURN s.mayRepeat
+END MayRepeat;
+END HTTP.ClientProtocol.

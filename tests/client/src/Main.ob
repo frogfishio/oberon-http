@@ -1,0 +1,24 @@
+MODULE Main;
+(* HTTP.Client against a scripted server on this computer, which is this program started a second time. *)
+IMPORT Peer, Kit, Links, Calls, Redirects, Kept, Saving, Broken, Secure, Way := HTTP.Internal.Outgoing, Process, Text, Time;
+
+(* Whose time counts? The one that is given: by the real clock all these are over. *)
+PROCEDURE Times;
+VAR c: Way.Connection; clock: Time.Clock; start, half, first, now: Time.Instant; span, gone: Time.Duration; moved: INTEGER;
+BEGIN
+  Time.Now(clock, start); REPEAT Time.Now(clock, now); ASSERT(Time.Elapsed(start, now, gone)) UNTIL Time.InMilliseconds(gone) >= 50;
+  ASSERT(Time.Milliseconds(5, span)); ASSERT(Time.Deadline(start, span, half)); ASSERT(Time.Deadline(half, span, first));
+  Way.SetTimeAt(c, 10, start); moved := 10;
+  ASSERT(Way.InTimeAt(c, half, moved, 1000, 10) & (moved = 10));  (* before the end *)
+  ASSERT(Way.InTimeAt(c, first, moved, 1000, 10) & (moved = 0));
+  Way.SetTimeAt(c, 10, start); moved := 9; ASSERT(~Way.InTimeAt(c, first, moved, 1000, 10))
+END Times;
+
+PROCEDURE main(): INTEGER;
+VAR arg: STRING; port, at: INTEGER;
+BEGIN
+  IF Process.ArgumentCount() = 1 THEN ASSERT(Process.Argument(0, arg) = Process.Ok); ASSERT(Text.ParseInt(arg, port, at) = 0); Peer.Work(port)
+  ELSE Links.Run; Peer.Start; Kit.Settings; Calls.Run; Redirects.Run; Kept.Run; Saving.Run; Broken.Run; Secure.Run; Peer.Stop; Times END
+RETURN 0
+END main;
+END Main.

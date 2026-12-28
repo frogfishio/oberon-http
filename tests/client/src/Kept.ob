@@ -1,0 +1,68 @@
+(* One connection for several calls, and when it is not used. *)
+MODULE Kept;
+IMPORT C := HTTP.Client, Kit, Peer, Text;
+
+TYPE Wait* = PROCEDURE (ms: INTEGER): BOOLEAN;
+
+VAR answer: C.Answer; c: C.Client;
+
+PROCEDURE Ok(body: STRING): STRING;
+RETURN Kit.Page("200 OK", "", body)
+END Ok;
+
+PROCEDURE Fails(url: STRING; status: INTEGER): BOOLEAN;
+RETURN (C.Get(c, url, answer) = status) & Kit.Nothing(answer)
+END Fails;
+
+PROCEDURE Gets(body: STRING; sentTwice: BOOLEAN): BOOLEAN;
+RETURN (C.Get(c, Kit.base, answer) = C.Ok) & Kit.Is(answer, 200, body) & (answer.sentTwice = sentTwice)
+END Gets;
+
+PROCEDURE Shared;
+VAR copy: C.Client;
+BEGIN
+  Kit.Open(c); copy := c; Peer.Accept; Kit.Answer(Ok("one")); Kit.Answer(Ok("two")); Peer.Go; ASSERT(Gets("one", FALSE)); ASSERT(C.Get(copy, Kit.base, answer) = C.Ok); ASSERT(Kit.Is(answer, 200, "two"));
+  (* Another server, and back again. *)
+  Peer.AcceptOther; Kit.Answer(Ok("other")); Peer.Accept; Kit.Answer(Ok("back")); Peer.Go; ASSERT(C.Get(c, Kit.other, answer) = C.Ok); ASSERT(Kit.Is(answer, 200, "other")); ASSERT(Gets("back", FALSE));
+  (* The server says that it closes, or that is how the body ends. *)
+  Peer.Accept; Kit.Answer(Ok("a")); Kit.Answer("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\nb"); Peer.Accept; Kit.Answer("HTTP/1.1 200 OK\r\n\r\nto the end"); Peer.Hang; Peer.Accept; Kit.Answer(Ok("c")); C.Close(c); Kit.Open(c); Peer.Go;
+  ASSERT(Gets("a", FALSE)); ASSERT(Gets("b", FALSE)); ASSERT(Gets("to the end", FALSE)); ASSERT(answer.mayBeCut); ASSERT(Gets("c", FALSE)); ASSERT(~answer.mayBeCut); C.Close(c)
+END Shared;
+
+(* The first call is over, and the connection is kept. *)
+PROCEDURE Warm;
+BEGIN C.Close(c); Kit.Open(c); Peer.Accept; Kit.Answer(Ok("first")); Peer.Go; ASSERT(Gets("first", FALSE))
+END Warm;
+
+(* What the server did while nobody used the connection. The client looks before its request goes, and sees only what has come by then. So the test
+   waits for that: Comes is TRUE when something is there to read, the end too. Only the stand-in for Net.TCP can say so, and Upload.ob calls this. *)
+PROCEDURE Unused*(Comes: Wait);
+BEGIN
+  (* Closed: nothing is sent twice, not even a POST. *)
+  Warm; Peer.Hang; Peer.Go; ASSERT(Comes(10000)); Peer.Settle; Peer.Accept; Kit.Answer(Ok("new")); Peer.Go; ASSERT(Gets("new", FALSE));
+  Warm; Peer.Hang; Peer.Go; ASSERT(Comes(10000)); Peer.Settle; Peer.Accept; Peer.HearHead; Peer.Hear(1); Peer.Say(Ok("posted")); Peer.Go; ASSERT(C.Post(c, Kit.base, "text/plain", BYTES("x"::bytes), answer) = C.Ok); ASSERT(Kit.Is(answer, 200, "posted") & ~answer.sentTwice);
+  (* What nobody asked for is not taken for an answer. *)
+  Warm; Peer.Say(Ok("evil")); Peer.Go; ASSERT(Comes(10000)); Peer.Settle; Peer.Accept; Kit.Answer(Ok("good")); Peer.Go; ASSERT(Gets("good", FALSE)); C.Close(c)
+END Unused;
+
+PROCEDURE Stale;
+VAR request: C.Request;
+BEGIN
+  (* Closed just when the request came: once more, and only once. *)
+  Warm; Peer.HearHead; Peer.Hang; Peer.Accept; Kit.Answer(Ok("again")); Peer.Go; ASSERT(Gets("again", TRUE)); ASSERT(Kit.Heard("GET /"));
+  Warm; Peer.HearHead; Peer.Hang; Peer.Accept; Kit.Answer(Ok("")); Peer.Go; request.method := "HEAD"; request.url := Kit.base; ASSERT(C.Send(c, request, answer) = C.Ok); ASSERT(answer.sentTwice);
+  Warm; Peer.HearHead; Peer.Hang; Peer.Accept; Peer.HearHead; Peer.Hang; Peer.Go; ASSERT(Fails(Kit.base, C.Lost)); ASSERT(answer.sentTwice); ASSERT(Peer.Untouched());
+  (* Not after one byte of an answer, not on a new connection, and nothing but GET and HEAD. *)
+  Warm; Peer.HearHead; Peer.Say("H"); Peer.Hang; Peer.Go; ASSERT(Fails(Kit.base, C.Lost)); ASSERT(~answer.sentTwice); ASSERT(Peer.Untouched());
+  Warm; Peer.HearHead; Peer.Say("HTTP/1.1 100 Continue\r\n\r\n"); Peer.Hang; Peer.Go; ASSERT(Fails(Kit.base, C.Lost)); ASSERT(~answer.sentTwice); ASSERT(Peer.Untouched());
+  C.Close(c); Kit.Open(c); Peer.Accept; Peer.HearHead; Peer.Hang; Peer.Go; ASSERT(Fails(Kit.base, C.Lost)); ASSERT(~answer.sentTwice); ASSERT(Peer.Untouched());
+  Warm; Peer.HearHead; Peer.Hear(1); Peer.Hang; Peer.Go; ASSERT(C.Post(c, Kit.base, "text/plain", BYTES("x"::bytes), answer) = C.OutcomeUnknown); ASSERT(Kit.Nothing(answer)); ASSERT(~answer.sentTwice); ASSERT(Peer.Untouched());
+  request.method := "DELETE"; Warm; Peer.HearHead; Peer.Hang; Peer.Go; ASSERT(C.Send(c, request, answer) = C.OutcomeUnknown); ASSERT(Peer.Untouched());
+  (* The client goes on after any of this. *)
+  Peer.Accept; Kit.Answer(Ok("after")); Peer.Go; ASSERT(Gets("after", FALSE)); C.Close(c)
+END Stale;
+
+PROCEDURE Run*;
+BEGIN Shared; Stale
+END Run;
+END Kept.
