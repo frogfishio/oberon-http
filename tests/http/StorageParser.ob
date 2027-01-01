@@ -1,0 +1,225 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT HTTP, Bytes;
+
+PROCEDURE Append(VAR dst: ARRAY OF BYTE; VAR used: INTEGER; text: ARRAY OF CHAR);
+VAR i: INTEGER;
+BEGIN i := 0; WHILE text[i] # 0X DO dst[used] := ORD(text[i]); INC(i); INC(used) END END Append;
+
+PROCEDURE HeaderRequest(VAR wire: ARRAY OF BYTE; VAR used: INTEGER);
+VAR text: ARRAY 128 OF CHAR; i, j: INTEGER;
+BEGIN
+  used := 0; text := "GET /"; Append(wire, used, text);
+  FOR i := 1 TO 4100 DO wire[used] := 97; INC(used) END;
+  text := " HTTP/1.1\r\nHost: example.com\r\nX-Long: "; Append(wire, used, text);
+  FOR i := 1 TO 4000 DO wire[used] := 98; INC(used) END;
+  text := "\r\n"; Append(wire, used, text);
+  FOR j := 1 TO 70 DO text := "X: v\r\n"; Append(wire, used, text) END;
+  text := "\r\n"; Append(wire, used, text)
+END HeaderRequest;
+
+PROCEDURE ChunkRequest(VAR wire: ARRAY OF BYTE; VAR used: INTEGER);
+VAR text: ARRAY 128 OF CHAR; i: INTEGER;
+BEGIN
+  used := 0; text := "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0;"; Append(wire, used, text);
+  FOR i := 1 TO 1100 DO wire[used] := 97; INC(used) END;
+  text := "\r\nX: "; Append(wire, used, text);
+  FOR i := 1 TO 8200 DO wire[used] := 98; INC(used) END;
+  text := "\r\n"; Append(wire, used, text);
+  FOR i := 1 TO 69 DO text := "X: v\r\n"; Append(wire, used, text) END;
+  text := "\r\n"; Append(wire, used, text)
+END ChunkRequest;
+
+PROCEDURE LargeHeaders;
+VAR p, other: HTTP.Parser; head, otherHead: ARRAY 10000 OF BYTE; fields, otherFields: ARRAY 80 OF HTTP.Field;
+    line, otherLine: ARRAY 10000 OF BYTE; wire: ARRAY 12000 OF BYTE; out: ARRAY 16 OF BYTE;
+    smallRequest: ARRAY 64 OF BYTE; text: ARRAY 64 OF CHAR; otherUsed: INTEGER;
+    smallHead: ARRAY 1 OF BYTE; smallFields: ARRAY 1 OF HTTP.Field; smallLine: ARRAY 1 OF BYTE;
+    host: ARRAY 4 OF BYTE; body, method, target, name, value: Bytes.Range;
+    used, n, rc: INTEGER;
+BEGIN
+  HeaderRequest(wire, used); ASSERT(used > 8192);
+  ASSERT(HTTP.Reset(p, head, fields, line, 5000, 10000, 80, 0));
+  body.start := 123; body.count := 456; n := 99;
+  ASSERT(HTTP.Feed(p, smallHead, fields, line, wire, 0, used, n, body) = HTTP.InvalidRange);
+  ASSERT((n = 0) & (body.start = 123) & (body.count = 456));
+  ASSERT(HTTP.Feed(p, head, smallFields, line, wire, 0, used, n, body) = HTTP.InvalidRange);
+  ASSERT(HTTP.Feed(p, head, fields, smallLine, wire, 0, used, n, body) = HTTP.InvalidRange);
+  rc := HTTP.Feed(p, head, fields, line, wire, 0, used, n, body);
+  ASSERT((rc = HTTP.Headers) & (n = used)); ASSERT(HTTP.Complete(p));
+  ASSERT(~HTTP.UpgradeReady(p)); ASSERT(~HTTP.Chunked(p)); ASSERT(HTTP.KeepAlive(p));
+  ASSERT(HTTP.ContentLength(p) = -1); ASSERT(HTTP.HeaderCount(p) = 72);
+  ASSERT(HTTP.Method(p, method) & (method.count = 3));
+  ASSERT(HTTP.Target(p, target) & (target.count = 4101));
+  ASSERT(HTTP.HeaderAt(p, fields, 0, name, value));
+  ASSERT(~HTTP.HeaderAt(p, smallFields, 0, name, value));
+  host[0] := 72; host[1] := 79; host[2] := 83; host[3] := 84;
+  ASSERT(HTTP.Header(p, head, fields, host, 4, 0, value));
+  ASSERT(~HTTP.Header(p, smallHead, fields, host, 4, 0, value));
+  ASSERT(HTTP.Copy(p, head, value, out, 0));
+  ASSERT((value.count = 11) & (out[0] = 101));
+  ASSERT(~HTTP.Copy(p, smallHead, value, out, 0));
+  otherUsed := 0; text := "GET / HTTP/1.1\r\nHost: x\r\n\r\n"; Append(smallRequest, otherUsed, text);
+  ASSERT(HTTP.Reset(other, otherHead, otherFields, otherLine, 64, 64, 80, 0));
+  ASSERT(HTTP.Feed(other, otherHead, otherFields, otherLine, smallRequest, 0, otherUsed, n, body) = HTTP.Headers);
+  ASSERT(~HTTP.Header(other, otherHead, fields, host, 4, 0, value));
+  ASSERT(~HTTP.HeaderAt(other, fields, 0, name, value));
+  ASSERT(~HTTP.Reset(p, head, fields, line, -1, 10000, 80, 0));
+  ASSERT(HTTP.Complete(p)); ASSERT(HTTP.Finish(p) = HTTP.Done)
+END LargeHeaders;
+
+PROCEDURE Trailers;
+VAR p: HTTP.Parser; head: ARRAY 256 OF BYTE; fields: ARRAY 8 OF HTTP.Field;
+    line: ARRAY 10000 OF BYTE; short: ARRAY 1024 OF BYTE; wire: ARRAY 12000 OF BYTE;
+    body: Bytes.Range; used, n, pos, rc: INTEGER;
+BEGIN
+  ChunkRequest(wire, used);
+  ASSERT(HTTP.Reset(p, head, fields, line, 128, 10000, 80, 0));
+  rc := HTTP.Feed(p, head, fields, line, wire, 0, used, n, body); ASSERT(rc = HTTP.Headers); pos := n;
+  ASSERT(HTTP.Chunked(p));
+  rc := HTTP.Feed(p, head, fields, line, wire, pos, used - pos, n, body);
+  ASSERT((rc = HTTP.Done) & (pos + n = used)); ASSERT(HTTP.Finish(p) = HTTP.Done);
+  ASSERT(HTTP.Reset(p, head, fields, short, 128, 10000, 80, 0));
+  rc := HTTP.Feed(p, head, fields, short, wire, 0, used, n, body); ASSERT(rc = HTTP.Headers); pos := n;
+  rc := HTTP.Feed(p, head, fields, short, wire, pos, used - pos, n, body); ASSERT(rc = HTTP.TooLarge);
+  ASSERT(HTTP.Finish(p) = HTTP.TooLarge);
+  ASSERT(HTTP.Reset(p, head, fields, line, 128, 8192, 80, 0));
+  rc := HTTP.Feed(p, head, fields, line, wire, 0, used, n, body); ASSERT(rc = HTTP.Headers); pos := n;
+  ASSERT(HTTP.Feed(p, head, fields, line, wire, pos, used - pos, n, body) = HTTP.TooLarge);
+  ASSERT(HTTP.Reset(p, head, fields, line, 128, 10000, 69, 0));
+  rc := HTTP.Feed(p, head, fields, line, wire, 0, used, n, body); ASSERT(rc = HTTP.Headers); pos := n;
+  ASSERT((HTTP.Feed(p, head, fields, line, wire, pos, used - pos, n, body) = HTTP.TooLarge) & (n > 0))
+END Trailers;
+
+PROCEDURE ExactAndRetry;
+VAR p: HTTP.Parser; head: ARRAY 27 OF BYTE; shortHead: ARRAY 26 OF BYTE;
+    fields: ARRAY 1 OF HTTP.Field; line: ARRAY 1 OF BYTE; wire: ARRAY 64 OF BYTE;
+    text: ARRAY 64 OF CHAR; body: Bytes.Range; used, n, pos: INTEGER;
+BEGIN
+  used := 0; text := "GET / HTTP/1.1\r\nHost: x\r\n\r\n"; Append(wire, used, text); ASSERT(used = 27);
+  ASSERT(HTTP.Reset(p, head, fields, line, 64, 64, 1, 0));
+  ASSERT(HTTP.Feed(p, head, fields, line, wire, 0, 10, n, body) = HTTP.NeedMore); ASSERT(n = 10); pos := n;
+  ASSERT(HTTP.Feed(p, shortHead, fields, line, wire, pos, used - pos, n, body) = HTTP.InvalidRange); ASSERT(n = 0);
+  ASSERT(HTTP.Feed(p, head, fields, line, wire, pos, used - pos, n, body) = HTTP.Headers);
+  ASSERT((pos + n = used) & HTTP.Complete(p));
+  ASSERT(HTTP.Reset(p, shortHead, fields, line, 64, 64, 1, 0));
+  ASSERT(HTTP.Feed(p, shortHead, fields, line, wire, 0, used, n, body) = HTTP.TooLarge);
+  ASSERT(HTTP.Finish(p) = HTTP.TooLarge)
+END ExactAndRetry;
+
+PROCEDURE SlotAndLine;
+VAR p: HTTP.Parser; head: ARRAY 128 OF BYTE; fields: ARRAY 2 OF HTTP.Field; shortFields: ARRAY 1 OF HTTP.Field;
+    line: ARRAY 3 OF BYTE; shortLine: ARRAY 2 OF BYTE; wire: ARRAY 128 OF BYTE; text: ARRAY 128 OF CHAR;
+    body: Bytes.Range; used, n, pos: INTEGER;
+BEGIN
+  used := 0; text := "GET / HTTP/1.1\r\nHost: x\r\nX: y\r\n\r\n"; Append(wire, used, text);
+  ASSERT(HTTP.Reset(p, head, fields, line, 128, 128, 2, 0));
+  ASSERT(HTTP.Feed(p, head, fields, line, wire, 0, used, n, body) = HTTP.Headers);
+  ASSERT(HTTP.HeaderCount(p) = 2);
+  ASSERT(HTTP.Reset(p, head, shortFields, line, 128, 128, 2, 0));
+  ASSERT(HTTP.Feed(p, head, shortFields, line, wire, 0, used, n, body) = HTTP.TooLarge);
+  used := 0; text := "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0;x\r\n\r\n"; Append(wire, used, text);
+  ASSERT(HTTP.Reset(p, head, fields, line, 128, 128, 2, 0));
+  ASSERT(HTTP.Feed(p, head, fields, line, wire, 0, used, n, body) = HTTP.Headers); pos := n;
+  ASSERT(HTTP.Feed(p, head, fields, line, wire, pos, used - pos, n, body) = HTTP.Done);
+  ASSERT(HTTP.Reset(p, head, fields, shortLine, 128, 128, 2, 0));
+  ASSERT(HTTP.Feed(p, head, fields, shortLine, wire, 0, used, n, body) = HTTP.Headers); pos := n;
+  ASSERT(HTTP.Feed(p, head, fields, shortLine, wire, pos, used - pos, n, body) = HTTP.TooLarge)
+END SlotAndLine;
+
+PROCEDURE Upgrade;
+VAR p: HTTP.Parser; head: ARRAY 256 OF BYTE; fields: ARRAY 8 OF HTTP.Field;
+    line: ARRAY 32 OF BYTE; wire: ARRAY 256 OF BYTE; text: ARRAY 128 OF CHAR;
+    body: Bytes.Range; n, used: INTEGER;
+BEGIN
+  used := 0; text := "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n"; Append(wire, used, text);
+  ASSERT(HTTP.ResetUpgrade(p, head, fields, line, 128, 256, 8));
+  ASSERT(HTTP.Feed(p, head, fields, line, wire, 0, used, n, body) = HTTP.Headers);
+  ASSERT((n = used) & HTTP.UpgradeReady(p)); ASSERT(HTTP.Finish(p) = HTTP.Done)
+END Upgrade;
+
+PROCEDURE BeforeReset;
+VAR parser: HTTP.Parser; head, line, wire: ARRAY 64 OF BYTE; fields: ARRAY 4 OF HTTP.Field;
+    text: ARRAY 64 OF CHAR; body: Bytes.Range; used, n: INTEGER;
+BEGIN
+  ASSERT(HTTP.Finish(parser) = HTTP.InvalidRange);
+  used := 0; text := "GET / HTTP/1.1\r\nHost: x\r\n\r\n"; Append(wire, used, text);
+  n := 99; body.start := 11; body.count := 12;
+  ASSERT(HTTP.Feed(parser, head, fields, line, wire, 0, used, n, body) = HTTP.InvalidRange);
+  ASSERT((n = 0) & (body.start = 11) & (body.count = 12));
+  ASSERT(HTTP.Reset(parser, head, fields, line, 64, 64, 4, 0));
+  ASSERT(HTTP.Feed(parser, head, fields, line, wire, 0, used, n, body) = HTTP.Headers);
+  ASSERT((n = used) & HTTP.Complete(parser));
+  ASSERT(HTTP.Finish(parser) = HTTP.Done)
+END BeforeReset;
+
+(* Malformed chunk extensions ending exactly at caller storage capacity. *)
+PROCEDURE ExactMalformed(text: ARRAY OF CHAR; VAR line: ARRAY OF BYTE);
+VAR p: HTTP.Parser; head: ARRAY 128 OF BYTE; fields: ARRAY 4 OF HTTP.Field;
+    wire: ARRAY 128 OF BYTE; prefix: ARRAY 128 OF CHAR; body: Bytes.Range;
+    used, n, pos: INTEGER;
+BEGIN
+  prefix := "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n";
+  Append(wire, used, prefix); Append(wire, used, text);
+  ASSERT(HTTP.Reset(p, head, fields, line, 128, 128, 4, 10));
+  ASSERT(HTTP.Feed(p, head, fields, line, wire, 0, used, n, body) = HTTP.Headers); pos := n;
+  ASSERT(HTTP.Feed(p, head, fields, line, wire, pos, used - pos, n, body) = HTTP.Malformed)
+END ExactMalformed;
+
+PROCEDURE ExactMalformedLines;
+VAR a: ARRAY 6 OF BYTE; b: ARRAY 3 OF BYTE; c: ARRAY 5 OF BYTE; d: ARRAY 2 OF BYTE;
+    text: ARRAY 16 OF CHAR;
+BEGIN
+  text := "0;x=\"\\\r\n"; ExactMalformed(text, a);
+  text := "0; \r\n"; ExactMalformed(text, b);
+  text := "0;x= \r\n"; ExactMalformed(text, c);
+  text := "0 \r\n"; ExactMalformed(text, d)
+END ExactMalformedLines;
+
+(* Metadata is invalidated when a later body error or EOF ends the request. *)
+PROCEDURE MetadataAfterFailure;
+VAR p: HTTP.Parser; head: ARRAY 256 OF BYTE; fields: ARRAY 4 OF HTTP.Field;
+    line: ARRAY 32 OF BYTE; wire: ARRAY 256 OF BYTE; text: ARRAY 128 OF CHAR;
+    dst: ARRAY 32 OF BYTE; body, part: Bytes.Range; used, n, pos: INTEGER;
+BEGIN
+  text := "POST /bad HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n";
+  Append(wire, used, text);
+  ASSERT(HTTP.Reset(p, head, fields, line, 128, 128, 4, 8));
+  ASSERT(HTTP.Feed(p, head, fields, line, wire, 0, used, n, body) = HTTP.Headers); pos := n;
+  ASSERT(HTTP.Target(p, part)); ASSERT(HTTP.Copy(p, head, part, dst, 0));
+  ASSERT(HTTP.Feed(p, head, fields, line, wire, pos, used - pos, n, body) = HTTP.Malformed);
+  ASSERT(~HTTP.Target(p, part)); ASSERT(~HTTP.Copy(p, head, part, dst, 0));
+  used := 0; text := "POST /short HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\na";
+  Append(wire, used, text);
+  ASSERT(HTTP.Reset(p, head, fields, line, 128, 128, 4, 8));
+  ASSERT(HTTP.Feed(p, head, fields, line, wire, 0, used, n, body) = HTTP.Headers); pos := n;
+  ASSERT(HTTP.Target(p, part));
+  ASSERT(HTTP.Feed(p, head, fields, line, wire, pos, used - pos, n, body) = HTTP.Body);
+  ASSERT(HTTP.Finish(p) = HTTP.Truncated);
+  ASSERT(~HTTP.Target(p, part)); ASSERT(~HTTP.Copy(p, head, part, dst, 0))
+END MetadataAfterFailure;
+
+(* Dispatch once, reset, then parse the unconsumed pipelined suffix. *)
+PROCEDURE Pipeline;
+VAR p: HTTP.Parser; head: ARRAY 128 OF BYTE; fields: ARRAY 4 OF HTTP.Field;
+    line: ARRAY 32 OF BYTE; wire: ARRAY 128 OF BYTE; text: ARRAY 128 OF CHAR;
+    body, part: Bytes.Range; dst: ARRAY 8 OF BYTE; used, n, pos, dispatched: INTEGER;
+BEGIN
+  text := "GET /one HTTP/1.1\r\nHost: x\r\n\r\nGET /two HTTP/1.1\r\nHost: x\r\n\r\n";
+  Append(wire, used, text);
+  ASSERT(HTTP.Reset(p, head, fields, line, 128, 128, 4, 0));
+  ASSERT(HTTP.Feed(p, head, fields, line, wire, 0, used, n, body) = HTTP.Headers); pos := n;
+  ASSERT(HTTP.Complete(p)); ASSERT(HTTP.Target(p, part));
+  ASSERT(HTTP.Copy(p, head, part, dst, 0)); ASSERT((part.count = 4) & (dst[1] = 111)); INC(dispatched);
+  ASSERT(HTTP.KeepAlive(p)); ASSERT(HTTP.Reset(p, head, fields, line, 128, 128, 4, 0));
+  ASSERT(HTTP.Feed(p, head, fields, line, wire, pos, used - pos, n, body) = HTTP.Headers); INC(pos, n);
+  ASSERT(HTTP.Complete(p)); ASSERT(HTTP.Target(p, part));
+  ASSERT(HTTP.Copy(p, head, part, dst, 0)); ASSERT((part.count = 4) & (dst[1] = 116)); INC(dispatched);
+  ASSERT((pos = used) & (dispatched = 2))
+END Pipeline;
+
+PROCEDURE main(): INTEGER;
+BEGIN ExactMalformedLines; LargeHeaders; Trailers; ExactAndRetry; SlotAndLine; Upgrade; BeforeReset; MetadataAfterFailure; Pipeline
+RETURN 0 END main;
+END Main.

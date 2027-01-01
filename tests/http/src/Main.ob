@@ -1,7 +1,10 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
 IMPORT H := HTTP, T := HTTP.Text, Bytes;
 
 TYPE Wire = ARRAY 8704 OF BYTE;
+VAR hpHead: ARRAY 8192 OF BYTE; hpFields: ARRAY 64 OF H.Field; hpLine: ARRAY 1024 OF BYTE; hpScratch: ARRAY 4096 OF BYTE;
 
 PROCEDURE Append(VAR wire: ARRAY OF BYTE; VAR used: INTEGER; text: STRING);
 VAR i: INTEGER;
@@ -13,7 +16,7 @@ PROCEDURE Matches(p: H.Parser; part: Bytes.Range; text: STRING);
 VAR dst: ARRAY 32 OF BYTE; i: INTEGER;
 BEGIN
   dst[0] := 77; dst[LEN(text) + 1] := 88;
-  ASSERT(part.count = LEN(text)); ASSERT(H.Copy(p, part, dst, 1));
+  ASSERT(part.count = LEN(text)); ASSERT(H.Copy(p, hpHead, part, dst, 1));
   FOR i := 0 TO LEN(text) - 1 DO ASSERT(dst[1 + i] = ORD(text[i])) END;
   ASSERT((dst[0] = 77) & (dst[LEN(text) + 1] = 88))
 END Matches;
@@ -24,13 +27,13 @@ BEGIN
   ASSERT(H.Method(p, value)); Matches(p, value, "POST");
   ASSERT(H.Target(p, value)); Matches(p, value, "/a?q=1");
   ASSERT(H.HeaderCount(p) = 4); ASSERT(H.KeepAlive(p));
-  ASSERT(H.HeaderAt(p, 1, name, value)); Matches(p, name, "X-Tag"); Matches(p, value, "first");
-  ASSERT(~H.HeaderAt(p, -1, name, value)); ASSERT(~H.HeaderAt(p, 4, name, value));
-  ASSERT(T.Header(p, "x-TAG", 0, value)); Matches(p, value, "first");
-  ASSERT(T.Header(p, "X-tag", 1, value)); Matches(p, value, "second");
-  dst[0] := 99; ASSERT(~H.Copy(p, value, dst, 0)); ASSERT(dst[0] = 99);
-  ASSERT(~T.Header(p, "x-tag", 2, value)); ASSERT(~T.Header(p, "x-tag", -1, value));
-  ASSERT(~T.Header(p, "x-end", 0, value));
+  ASSERT(H.HeaderAt(p, hpFields, 1, name, value)); Matches(p, name, "X-Tag"); Matches(p, value, "first");
+  ASSERT(~H.HeaderAt(p, hpFields, -1, name, value)); ASSERT(~H.HeaderAt(p, hpFields, 4, name, value));
+  ASSERT(T.Header(p, hpHead, hpFields, "x-TAG", 0, hpScratch, value)); Matches(p, value, "first");
+  ASSERT(T.Header(p, hpHead, hpFields, "X-tag", 1, hpScratch, value)); Matches(p, value, "second");
+  dst[0] := 99; ASSERT(~H.Copy(p, hpHead, value, dst, 0)); ASSERT(dst[0] = 99);
+  ASSERT(~T.Header(p, hpHead, hpFields, "x-tag", 2, hpScratch, value)); ASSERT(~T.Header(p, hpHead, hpFields, "x-tag", -1, hpScratch, value));
+  ASSERT(~T.Header(p, hpHead, hpFields, "x-end", 0, hpScratch, value));
   ASSERT(H.Chunked(p) = chunked);
   IF chunked THEN ASSERT(H.ContentLength(p) = (-1)) ELSE ASSERT(H.ContentLength(p) = 5) END
 END Metadata;
@@ -56,7 +59,7 @@ BEGIN
   Append(wire, used, "GET /next HTTP/1.1\r\nHost: test\r\nConnection: keep-alive, Close\r\n\r\n");
   expected[0] := 65; expected[1] := 0; expected[2] := 255; expected[3] := 66; expected[4] := 67;
   FOR split := 0 TO stop DO
-    ASSERT(H.Reset(p, 5)); ASSERT(~H.Method(p, field));
+    ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 5)); ASSERT(~H.Method(p, field));
     headers := 0; pos := 0; decoded := 0;
     REPEAT
       IF split = 0 THEN limit := pos + 1
@@ -64,7 +67,7 @@ BEGIN
       ELSE limit := used
       END;
       FOR i := 0 TO limit - pos - 1 DO scratch[i + 3] := wire[pos + i] END;
-      code := H.Feed(p, scratch, 3, limit - pos, n, body);
+      code := H.Feed(p, hpHead, hpFields, hpLine, scratch, 3, limit - pos, n, body);
       ASSERT((n >= 0) & (n <= limit - pos));
       IF code = H.NeedMore THEN ASSERT(n = limit - pos)
       ELSIF code = H.Headers THEN
@@ -82,12 +85,12 @@ BEGIN
     ASSERT((pos = stop) & (decoded = 5) & (headers = 1));
     FOR i := 0 TO LEN(scratch) - 1 DO scratch[i] := 42 END;
     Metadata(p, chunked);
-    ASSERT(H.Feed(p, wire, pos, used - pos, n, body) = H.Done); ASSERT(n = 0);
+    ASSERT(H.Feed(p, hpHead, hpFields, hpLine, wire, pos, used - pos, n, body) = H.Done); ASSERT(n = 0);
     ASSERT(H.Finish(p) = H.Done);
-    ASSERT(H.Reset(p, 0)); ASSERT(~T.Header(p, "x-tag", 0, field));
-    ASSERT(H.Feed(p, wire, pos, used - pos, n, body) = H.Headers);
+    ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0)); ASSERT(~T.Header(p, hpHead, hpFields, "x-tag", 0, hpScratch, field));
+    ASSERT(H.Feed(p, hpHead, hpFields, hpLine, wire, pos, used - pos, n, body) = H.Headers);
     ASSERT((pos + n = used) & ~H.KeepAlive(p)); ASSERT(H.Target(p, field)); Matches(p, field, "/next");
-    ASSERT(H.Feed(p, wire, used, 0, n, body) = H.Done); ASSERT(n = 0)
+    ASSERT(H.Feed(p, hpHead, hpFields, hpLine, wire, used, 0, n, body) = H.Done); ASSERT(n = 0)
   END
 END Replay;
 
@@ -96,7 +99,7 @@ PROCEDURE Drive(VAR p: H.Parser; wire: ARRAY OF BYTE; used: INTEGER): INTEGER;
 VAR pos, n, code: INTEGER; body: Bytes.Range;
 BEGIN
   REPEAT
-    code := H.Feed(p, wire, pos, used - pos, n, body);
+    code := H.Feed(p, hpHead, hpFields, hpLine, wire, pos, used - pos, n, body);
     ASSERT((n >= 0) & (n <= used - pos)); INC(pos, n);
     IF (code = H.Headers) OR (code = H.Body) THEN ASSERT(n > 0) END
   UNTIL (code # H.Headers) & (code # H.Body);
@@ -107,10 +110,10 @@ END Drive;
 PROCEDURE Reject(text: STRING);
 VAR wire: Wire; p: H.Parser; body: Bytes.Range; used, code, n: INTEGER;
 BEGIN
-  Append(wire, used, text); ASSERT(H.Reset(p, 1024));
+  Append(wire, used, text); ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 1024));
   code := Drive(p, wire, used);
   ASSERT((code = H.Malformed) OR (code = H.Unsupported) OR (code = H.TooLarge));
-  ASSERT(H.Feed(p, wire, 0, used, n, body) = code); ASSERT(n = 0);
+  ASSERT(H.Feed(p, hpHead, hpFields, hpLine, wire, 0, used, n, body) = code); ASSERT(n = 0);
   ASSERT(H.Finish(p) = code)
 END Reject;
 
@@ -171,52 +174,52 @@ VAR p: H.Parser; wire: Wire; used, i, code: INTEGER;
 BEGIN
   Append(wire, used, text);
   FOR i := 1 TO used - 1 DO
-    ASSERT(H.Reset(p, 5)); code := Drive(p, wire, i); ASSERT(code = H.NeedMore);
+    ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 5)); code := Drive(p, wire, i); ASSERT(code = H.NeedMore);
     ASSERT(H.Finish(p) = H.Truncated); ASSERT(H.Finish(p) = H.Truncated)
   END;
-  ASSERT(H.Reset(p, 5)); ASSERT(Drive(p, wire, used) = H.Done); ASSERT(H.Finish(p) = H.Done)
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 5)); ASSERT(Drive(p, wire, used) = H.Done); ASSERT(H.Finish(p) = H.Done)
 END CutEOF;
 
 PROCEDURE Boundaries;
 VAR p: H.Parser; wire: Wire; part: Bytes.Range; n, used, i: INTEGER;
 BEGIN
-  ASSERT(H.Reset(p, 0)); ASSERT(H.Finish(p) = H.End);
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0)); ASSERT(H.Finish(p) = H.End);
   CutEOF("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello");
   CutEOF("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\nY: x\r\n\r\n");
   Append(wire, used, "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n");
-  ASSERT(H.Reset(p, 0)); ASSERT(~H.Reset(p, -1));
-  ASSERT(H.Feed(p, wire, -1, 1, n, part) = H.InvalidRange); ASSERT(n = 0);
-  ASSERT(H.Feed(p, wire, 1, 9223372036854775807, n, part) = H.InvalidRange); ASSERT(n = 0);
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0)); ASSERT(~H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, -1));
+  ASSERT(H.Feed(p, hpHead, hpFields, hpLine, wire, -1, 1, n, part) = H.InvalidRange); ASSERT(n = 0);
+  ASSERT(H.Feed(p, hpHead, hpFields, hpLine, wire, 1, 9223372036854775807, n, part) = H.InvalidRange); ASSERT(n = 0);
   ASSERT(Drive(p, wire, used) = H.Done);
   used := 0; Append(wire, used, "GET / HTTP/1.1\r\nHost: x\r\n");
-  FOR i := 2 TO H.MaxFields DO Append(wire, used, "Y:\r\n") END;
+  FOR i := 2 TO 64 DO Append(wire, used, "Y:\r\n") END;
   Append(wire, used, "\r\n");
-  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.Done);
-  ASSERT(H.HeaderCount(p) = H.MaxFields);
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0)); ASSERT(Drive(p, wire, used) = H.Done);
+  ASSERT(H.HeaderCount(p) = 64);
   DEC(used, 2); Append(wire, used, "Z:\r\n\r\n");
-  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge);
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge);
   used := 0; Append(wire, used, "GET / HTTP/1.1\r\nHost: x\r\n");
   FOR i := 1 TO 2 DO
     Append(wire, used, "Y:");
-    WHILE used < i * (H.MaxHead DIV 2) - 3 DO wire[used] := 97; INC(used) END;
+    WHILE used < i * (8192 DIV 2) - 3 DO wire[used] := 97; INC(used) END;
     Append(wire, used, "\r\n")
   END;
   (* End the second field early enough for the final empty line. *)
-  DEC(used, 3); Append(wire, used, "\r\n\r\n"); ASSERT(used = H.MaxHead);
-  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.Done);
+  DEC(used, 3); Append(wire, used, "\r\n\r\n"); ASSERT(used = 8192);
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0)); ASSERT(Drive(p, wire, used) = H.Done);
   DEC(used, 4); Append(wire, used, "x\r\n\r\n");
-  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge);
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge);
   used := 0; Append(wire, used, "GET /");
-  FOR i := 1 TO H.MaxLine - 14 DO Append(wire, used, "a") END;
+  FOR i := 1 TO 4096 - 14 DO Append(wire, used, "a") END;
   Append(wire, used, " HTTP/1.1\r\nHost: x\r\n\r\n");
-  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.Done);
-  used := H.MaxLine - 9; Append(wire, used, "a HTTP/1.1\r\nHost: x\r\n\r\n");
-  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge);
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0)); ASSERT(Drive(p, wire, used) = H.Done);
+  used := 4096 - 9; Append(wire, used, "a HTTP/1.1\r\nHost: x\r\n\r\n");
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge);
   used := 0; Append(wire, used, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\n");
-  ASSERT(H.Reset(p, 5)); ASSERT(Drive(p, wire, used) = H.TooLarge);
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 5)); ASSERT(Drive(p, wire, used) = H.TooLarge);
   used := 0; Append(wire, used, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n");
   Append(wire, used, "3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n");
-  ASSERT(H.Reset(p, 5)); ASSERT(Drive(p, wire, used) = H.TooLarge)
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 5)); ASSERT(Drive(p, wire, used) = H.TooLarge)
 END Boundaries;
 
 PROCEDURE ChunkLimits;
@@ -224,31 +227,73 @@ VAR wire: Wire; p: H.Parser; head, used, i, j, last: INTEGER;
 BEGIN
   Append(wire, head, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n");
   used := head; Append(wire, used, "0;x=");
-  WHILE used < head + H.MaxChunkLine DO wire[used] := 97; INC(used) END;
+  WHILE used < head + 1024 DO wire[used] := 97; INC(used) END;
   Append(wire, used, "\r\n\r\n");
-  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.Done);
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0)); ASSERT(Drive(p, wire, used) = H.Done);
   DEC(used, 4); Append(wire, used, "a\r\n\r\n");
-  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge);
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge);
   Append(wire, head, "0\r\n"); used := head;
-  FOR i := 1 TO H.MaxFields DO Append(wire, used, "X:\r\n") END;
+  FOR i := 1 TO 64 DO Append(wire, used, "X:\r\n") END;
   Append(wire, used, "\r\n");
-  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.Done);
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0)); ASSERT(Drive(p, wire, used) = H.Done);
   DEC(used, 2); Append(wire, used, "Y:\r\n\r\n");
-  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge);
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge);
   used := head;
   FOR i := 1 TO 8 DO
-    last := head + i * (H.MaxHead DIV 8);
+    last := head + i * (8192 DIV 8);
     IF i = 8 THEN DEC(last, 2) END;
     Append(wire, used, "X:");
     FOR j := used TO last - 3 DO wire[j] := 98 END;
     used := last - 2; Append(wire, used, "\r\n")
   END;
-  Append(wire, used, "\r\n"); ASSERT(used - head = H.MaxHead);
-  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.Done);
+  Append(wire, used, "\r\n"); ASSERT(used - head = 8192);
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0)); ASSERT(Drive(p, wire, used) = H.Done);
   DEC(used, 4); Append(wire, used, "z\r\n\r\n");
-  ASSERT(H.Reset(p, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge)
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0)); ASSERT(Drive(p, wire, used) = H.TooLarge)
 END ChunkLimits;
 
+PROCEDURE DepthCases;
+VAR p: H.Parser; wire: Wire; part, name: Bytes.Range; used, n: INTEGER;
+BEGIN
+  Append(wire, used, "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 99\r\n\r\n");
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 100)); ASSERT(Drive(p, wire, used) = H.NeedMore);
+  ASSERT(H.ContentLength(p) = 99); ASSERT(H.Finish(p) = H.Truncated);
+  ASSERT(~H.Method(p, part)); ASSERT(~H.Target(p, part));
+  used := 0; Append(wire, used, "POST / HTTP/1.1\r\nHost: [::1]\r\nTransfer-Encoding: chunked\r\n\r\nA\r\n0123456789\r\n0\r\n\r\n");
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 10)); ASSERT(Drive(p, wire, used) = H.Done);
+  used := 0; Append(wire, used, "GET / HTTP/1.1\r\nHost: [2001:db8::1]\r\nX:   \r\n\r\n");
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0)); ASSERT(Drive(p, wire, used) = H.Done);
+  ASSERT(H.HeaderAt(p, hpFields, 1, name, part)); ASSERT(part.count = 0);
+  Reject("GET / HTTP/1.1\r\nHost: [1:2:3:4:5:6:7:8::]\r\n\r\n");
+  Reject("GET / HTTP/1.1\r\nHost: [:1]\r\n\r\n");
+  Reject("GET / HTTP/1.1\r\nHost: x\r\nX: a\u{1}b\r\n\r\n");
+  used := 0; Append(wire, used, "GET /z%2f HTTP/1.1\r\nHost: x\r\n\r\n");
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0));
+  ASSERT(Drive(p, wire, used) = H.Done);
+  Reject("GET / HTTP/1.1\r\nHost: [1x2:3:4:5:6:7:8]\r\n\r\n");
+  Reject("GET / HTTP/1.1\r\nHost: x:\r\n\r\n")
+END DepthCases;
+
+(* Dotted numeric hosts are reserved for strict four-octet IPv4. *)
+PROCEDURE HostPolicy;
+VAR p: H.Parser; wire: Wire; used: INTEGER;
+BEGIN
+  Append(wire, used, "GET / HTTP/1.1\r\nHost: 123.456.example\r\n\r\n");
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0));
+  ASSERT(Drive(p, wire, used) = H.Done);
+  used := 0; Append(wire, used, "GET / HTTP/1.1\r\nHost: 192.0.2.1\r\n\r\n");
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0));
+  ASSERT(Drive(p, wire, used) = H.Done);
+  used := 0; Append(wire, used, "GET / HTTP/1.1\r\nHost: 192.0.2.1.\r\n\r\n");
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0));
+  ASSERT(Drive(p, wire, used) = H.Done);
+  used := 0; Append(wire, used, "GET / HTTP/1.1\r\nHost: 123.456\r\n\r\n");
+  ASSERT(H.Reset(p, hpHead, hpFields, hpLine, 4096, 8192, 64, 0));
+  ASSERT(Drive(p, wire, used) = H.Malformed);
+  Reject("GET / HTTP/1.1\r\nHost: 192.0.2.256\r\n\r\n");
+  Reject("GET / HTTP/1.1\r\nHost: 192.00.2.1\r\n\r\n")
+END HostPolicy;
+
 PROCEDURE main*(): INTEGER;
-BEGIN Replay(FALSE); Replay(TRUE); Attacks; Boundaries; ChunkLimits; RETURN 0 END main;
+BEGIN Replay(FALSE); Replay(TRUE); DepthCases; Attacks; Boundaries; ChunkLimits; HostPolicy; RETURN 0 END main;
 END Main.

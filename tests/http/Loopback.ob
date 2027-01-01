@@ -1,8 +1,10 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
 IMPORT H := HTTP, IP := Net.IP, TCP := Net.TCP, E := Host.Events, S := Net.Status,
        B := IO.Buffered, IO, Bytes;
 
-VAR events: E.Handle;
+VAR events: E.Handle; backing, head, line: ARRAY 8192 OF BYTE; fields: ARRAY 64 OF H.Field;
 
 PROCEDURE Wait(VAR stream: TCP.Stream; interest: INTEGER);
 VAR key, flags: INTEGER;
@@ -50,11 +52,11 @@ BEGIN
   B.Init(ring, data);
   WHILE (H.Pending(w) > 0) OR (B.Pending(ring) > 0) DO
     IF (H.Pending(w) > 0) & (B.Available(ring) > 0) THEN
-      ASSERT(H.Drain(w, ring, data, n) = IO.Ok);
+      ASSERT(H.Drain(w, backing, ring, data, n) = IO.Ok);
       IF B.Available(ring) = 0 THEN
         before := H.Pending(w);
-        IF H.Sent(w) THEN ASSERT(H.Drain(w, ring, data, n) = IO.End)
-        ELSE ASSERT(H.Drain(w, ring, data, n) = IO.WouldBlock) END;
+        IF H.Sent(w) THEN ASSERT(H.Drain(w, backing, ring, data, n) = IO.End)
+        ELSE ASSERT(H.Drain(w, backing, ring, data, n) = IO.WouldBlock) END;
         ASSERT((n = 0) & (H.Pending(w) = before))
       END
     END;
@@ -70,20 +72,20 @@ END Flush;
 PROCEDURE Respond(VAR server: TCP.Stream; VAR w: H.Writer; p: H.Parser; index: INTEGER);
 VAR payload: ARRAY 3 OF BYTE; n, i: INTEGER;
 BEGIN
-  IF index = 1 THEN ASSERT(H.StartFixed(w, 200, 3, ~H.KeepAlive(p)) = IO.Ok)
-  ELSE ASSERT(H.StartChunked(w, 200, ~H.KeepAlive(p)) = IO.Ok)
+  IF index = 1 THEN ASSERT(H.StartFixed(w, backing, 200, 3, ~H.KeepAlive(p)) = IO.Ok)
+  ELSE ASSERT(H.StartChunked(w, backing, 200, ~H.KeepAlive(p)) = IO.Ok)
   END;
-  ASSERT(H.EndHeaders(w) = IO.Ok); Flush(server, w);
+  ASSERT(H.EndHeaders(w, backing) = IO.Ok); Flush(server, w);
   FOR i := 0 TO 2 DO payload[i] := 65 + 3 * (index - 1) + i END;
   IF index = 1 THEN
-    ASSERT(H.Write(w, payload, 0, 3, n) = IO.Ok); ASSERT(n = 3)
+    ASSERT(H.Write(w, backing, payload, 0, 3, n) = IO.Ok); ASSERT(n = 3)
   ELSE
-    ASSERT(H.Write(w, payload, 0, 1, n) = IO.Ok); ASSERT(n = 1);
-    ASSERT(H.Write(w, payload, 1, 2, n) = IO.WouldBlock); ASSERT(n = 0);
+    ASSERT(H.Write(w, backing, payload, 0, 1, n) = IO.Ok); ASSERT(n = 1);
+    ASSERT(H.Write(w, backing, payload, 1, 2, n) = IO.WouldBlock); ASSERT(n = 0);
     Flush(server, w);
-    ASSERT(H.Write(w, payload, 1, 2, n) = IO.Ok); ASSERT(n = 2)
+    ASSERT(H.Write(w, backing, payload, 1, 2, n) = IO.Ok); ASSERT(n = 2)
   END;
-  Flush(server, w); ASSERT(H.EndResponse(w) = IO.Ok);
+  Flush(server, w); ASSERT(H.EndResponse(w, backing) = IO.Ok);
   Flush(server, w); ASSERT(H.Sent(w))
 END Respond;
 
@@ -110,7 +112,7 @@ VAR ring: B.Buffer; data: ARRAY 11 OF BYTE; p: H.Parser; w: H.Writer;
     window, body, target: Bytes.Range; path: ARRAY 2 OF BYTE;
     code, event, n, consumed, heads, messages, decoded, i: INTEGER;
 BEGIN
-  B.Init(ring, data); ASSERT(H.Reset(p, 3));
+  B.Init(ring, data); ASSERT(H.Reset(p, head, fields, line, 4096, 8192, 64, 3));
   WHILE messages < 2 DO
     IF B.Pending(ring) = 0 THEN
       ASSERT(B.Writable(ring, window) = IO.Ok);
@@ -120,10 +122,10 @@ BEGIN
       END
     END;
     IF B.Readable(ring, window) = IO.Ok THEN
-      event := H.Feed(p, data, window.start, window.count, consumed, body);
+      event := H.Feed(p, head, fields, line, data, window.start, window.count, consumed, body);
       IF event = H.Headers THEN
         INC(heads); ASSERT(H.KeepAlive(p) = (heads = 1));
-        ASSERT(H.Target(p, target)); ASSERT(H.Copy(p, target, path, 0));
+        ASSERT(H.Target(p, target)); ASSERT(H.Copy(p, head, target, path, 0));
         ASSERT((target.count = 2) & (path[0] = 47) & (path[1] = 48 + heads))
       ELSIF event = H.Body THEN
         FOR i := body.start TO body.start + body.count - 1 DO
@@ -135,7 +137,7 @@ BEGIN
       IF H.Complete(p) THEN
         INC(messages); ASSERT(decoded = 3 * messages);
         Respond(server, w, p, messages);
-        IF messages = 1 THEN ASSERT(H.Reset(p, 3)) END
+        IF messages = 1 THEN ASSERT(H.Reset(p, head, fields, line, 4096, 8192, 64, 3)) END
       END
     END
   END;

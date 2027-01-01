@@ -1,0 +1,17 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT H := HTTP, Bytes, Process, Text;
+PROCEDURE main(): INTEGER;
+VAR p: H.Parser; head: ARRAY 128 OF BYTE; fields: ARRAY 8 OF H.Field; line: ARRAY 128 OF BYTE; body: Bytes.Range; request: ARRAY 33 OF BYTE;
+    arg: STRING; requestText: ARRAY 34 OF CHAR; n, at, i, consumed, event: INTEGER;
+BEGIN
+  ASSERT(Process.Argument(0, arg) = Process.Ok); ASSERT(Text.ParseInt(arg, n, at) = 0);
+  requestText := "GET /health HTTP/1.1\r\nHost: a\r\n\r\n";
+  FOR i := 0 TO LEN(request)-1 DO request[i] := ORD(requestText[i]) END;
+  FOR i := 1 TO n * 1000 DO
+    ASSERT(H.Reset(p, head, fields, line, 128, 128, 8, 0)); event := H.Feed(p, head, fields, line, request, 0, 33, consumed, body);
+    ASSERT((event = H.Headers) & (consumed = 33) & H.Complete(p))
+  END
+RETURN 0 END main;
+END Main.

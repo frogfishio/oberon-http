@@ -1,0 +1,33 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT HTTP, T := HTTP.Text, Bytes, IO;
+PROCEDURE main(): INTEGER;
+VAR p: HTTP.Parser; w: HTTP.Writer; fields: ARRAY 3 OF HTTP.Field;
+    head, backing, wire, scratch: ARRAY 10000 OF BYTE; line: ARRAY 16 OF BYTE;
+    short: ARRAY 3 OF BYTE; body, value: Bytes.Range; text, name: STRING;
+    i, used, n, status: INTEGER;
+BEGIN
+  used := 0; text := "GET / HTTP/1.1\r\nHost: x\r\n";
+  FOR i := 0 TO LEN(text) - 1 DO wire[used] := ORD(text[i]); INC(used) END;
+  name := ""; FOR i := 1 TO 4097 DO name := name + "a"; wire[used] := 97; INC(used) END;
+  wire[used] := 58; wire[used + 1] := 32; wire[used + 2] := 118;
+  wire[used + 3] := 13; wire[used + 4] := 10; wire[used + 5] := 13; wire[used + 6] := 10; INC(used, 7);
+  ASSERT(HTTP.Reset(p, head, fields, line, 5000, 10000, 3, 0));
+  ASSERT(HTTP.Feed(p, head, fields, line, wire, 0, used, n, body) = HTTP.Headers);
+  value.start := 77; value.count := 88; short[0] := 99;
+  ASSERT(~T.Header(p, head, fields, name, 0, short, value));
+  ASSERT((value.start = 77) & (value.count = 88) & (short[0] = 99));
+  ASSERT(~T.Header(p, head, fields, "é", 0, scratch, value));
+  ASSERT((value.start = 77) & (value.count = 88));
+  ASSERT(T.Header(p, head, fields, name, 0, scratch, value)); ASSERT(value.count = 1);
+  ASSERT(HTTP.Copy(p, head, value, scratch, 0)); ASSERT(scratch[0] = 118);
+  ASSERT(HTTP.StartFixed(w, backing, 200, 0, FALSE) = IO.Ok);
+  ASSERT(T.AddHeader(w, backing, name, "v", short) = HTTP.TooLarge);
+  ASSERT(T.AddHeader(w, backing, "x", "é", scratch) = HTTP.Malformed);
+  ASSERT(T.AddHeader(w, backing, name, "v", scratch) = IO.Ok);
+  ASSERT(HTTP.EndHeaders(w, backing) = IO.Ok);
+  status := HTTP.Pull(w, backing, wire, 0, LEN(wire), n);
+  ASSERT((status = IO.Ok) & (n > 4097))
+RETURN 0 END main;
+END Main.

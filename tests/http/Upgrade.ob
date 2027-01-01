@@ -1,0 +1,59 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT H := HTTP, Bytes, IO;
+PROCEDURE Put(VAR dst: ARRAY OF BYTE; text: STRING): INTEGER;
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(text)-1 DO dst[i] := ORD(text[i]) END
+RETURN LEN(text) END Put;
+PROCEDURE Refuse(text: STRING);
+VAR head, line: ARRAY 256 OF BYTE; fields: ARRAY 16 OF H.Field; p: H.Parser; body: Bytes.Range; wire: ARRAY 256 OF BYTE; n, used, rc: INTEGER;
+BEGIN
+  n := Put(wire, text); ASSERT(H.ResetUpgrade(p, head, fields, line, 256, 256, 16)); rc := H.Feed(p, head, fields, line, wire, 0, n, used, body);
+  ASSERT((rc = H.Malformed) OR (rc = H.Unsupported)); ASSERT(~H.UpgradeReady(p))
+END Refuse;
+PROCEDURE main(): INTEGER;
+VAR head, line: ARRAY 256 OF BYTE; fields: ARRAY 16 OF H.Field; p: H.Parser; w: H.Writer; backing: ARRAY 256 OF BYTE; body: Bytes.Range; wire, out: ARRAY 256 OF BYTE;
+    accept: ARRAY 28 OF BYTE; short: ARRAY 27 OF BYTE;
+    request, expected, token: STRING; n, used, rc, i, received, part: INTEGER;
+BEGIN
+  request := "GET / HTTP/1.1\r\nHost: example.org\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\n\r\n";
+  n := Put(wire, request); wire[n] := 77; ASSERT(H.ResetUpgrade(p, head, fields, line, 256, 256, 16));
+  FOR i := 0 TO n-1 DO
+    rc := H.Feed(p, head, fields, line, wire, i, 1, used, body); ASSERT(used = 1);
+    IF i < n-1 THEN ASSERT(rc = H.NeedMore) ELSE ASSERT(rc = H.Headers) END
+  END;
+  ASSERT(H.UpgradeReady(p)); ASSERT(H.Complete(p));
+  ASSERT(H.ResetUpgrade(p, head, fields, line, 256, 256, 16)); rc := H.Feed(p, head, fields, line, wire, 0, n+1, used, body);
+  ASSERT((rc = H.Headers) & (used = n) & H.UpgradeReady(p));
+  ASSERT(H.ResetUpgrade(p, head, fields, line, 256, 256, 16)); ASSERT(H.Reset(p, head, fields, line, 256, 256, 16, 100)); ASSERT(~H.UpgradeReady(p));
+  ASSERT(H.Feed(p, head, fields, line, wire, 0, n, used, body) = H.Unsupported);
+  Refuse("get / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+  Refuse("GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+  Refuse("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n");
+  Refuse("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade,,keep-alive\r\n\r\n");
+  Refuse("POST / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+  Refuse("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: close, Upgrade\r\n\r\n");
+  Refuse("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+  Refuse("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nContent-Length: 0\r\n\r\n");
+  Refuse("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nTransfer-Encoding: chunked\r\n\r\n");
+  Refuse("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nExpect: 100-continue\r\n\r\n");
+  Refuse("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nTrailer: x\r\n\r\n");
+  Refuse("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: keep-alive\r\n\r\n");
+  token := "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+  FOR i := 0 TO 27 DO accept[i] := ORD(token[i]) END;
+  ASSERT(H.StartSwitching(w, backing, short) = H.InvalidRange);
+  accept[3] := 13; ASSERT(H.StartSwitching(w, backing, accept) = H.Malformed); accept[3] := ORD(token[3]);
+  accept[3] := 10; ASSERT(H.StartSwitching(w, backing, accept) = H.Malformed); accept[3] := ORD(token[3]);
+  accept[26] := 112; ASSERT(H.StartSwitching(w, backing, accept) = H.Malformed); accept[26] := 111;
+  ASSERT(H.StartSwitching(w, backing, accept) = IO.Ok);
+  expected := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+  received := 0;
+  WHILE H.Pending(w) > 0 DO
+    ASSERT(H.Pull(w, backing, out, received, 1, part) = IO.Ok); ASSERT(part = 1); INC(received, part)
+  END;
+  ASSERT(H.Sent(w) & (received = LEN(expected)));
+  FOR i := 0 TO received-1 DO ASSERT(out[i] = ORD(expected[i])) END;
+  ASSERT(H.StartFixed(w, backing, 101, 0, FALSE) = H.InvalidRange)
+RETURN 0 END main;
+END Main.

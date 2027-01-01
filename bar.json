@@ -1,37 +1,409 @@
 {
   "format": "oberon.bar/1",
   "promises": [
-    { "id": "REQUEST", "statement": "Reads a request from any chunks, and keeps its line, headers and exact length after the input is reused.",
-      "clients": ["request", "ring", "loopback"], "faults": ["request-length", "names"] },
-    { "id": "REFUSE", "statement": "Refuses ambiguous or malformed framing, and stays refused.",
-      "clients": ["request"], "faults": ["double-length"] },
-    { "id": "RESPONSE", "statement": "Writes exactly the length or chunks it announced.",
-      "clients": ["responses", "large", "loopback"], "faults": ["response-length"] },
-    { "id": "INJECT", "statement": "No header name or value can add a line to the response.",
-      "clients": ["responses"], "faults": ["injection"] },
-    { "id": "PRESSURE", "statement": "A full output waits, loses nothing and repeats nothing.",
-      "clients": ["large", "loopback"], "faults": ["backpressure"] }
+    {
+      "id": "REQUEST",
+      "statement": "Reads a request from any chunks, keeps its line, headers and exact length after the input is reused until reset or a terminal error, and permits dispatch once and reset before consuming a pipelined suffix.",
+      "clients": [
+        "request",
+        "ring",
+        "loopback",
+        "example-heap-free",
+        "storage-parser"
+      ],
+      "faults": [
+        "request-length",
+        "names"
+      ]
+    },
+    {
+      "id": "REFUSE",
+      "statement": "Refuses ambiguous or malformed framing, stays refused, and invalidates retained metadata after a terminal error or truncation.",
+      "clients": [
+        "request",
+        "storage-parser"
+      ],
+      "faults": [
+        "double-length"
+      ]
+    },
+    {
+      "id": "RESPONSE",
+      "statement": "Writes exactly the length or chunks it announced.",
+      "clients": [
+        "responses",
+        "large",
+        "loopback",
+        "example-heap-free"
+      ],
+      "faults": [
+        "response-length"
+      ]
+    },
+    {
+      "id": "INJECT",
+      "statement": "No header name or value can add a line to the response.",
+      "clients": [
+        "responses"
+      ],
+      "faults": [
+        "injection"
+      ]
+    },
+    {
+      "id": "PRESSURE",
+      "statement": "A full output waits, loses nothing and repeats nothing.",
+      "clients": [
+        "large",
+        "loopback"
+      ],
+      "faults": [
+        "backpressure"
+      ]
+    },
+    {
+      "id": "UPGRADE",
+      "statement": "Opt-in upgrade parsing validates the body-free request and writes an exact switching response with a canonical accept value.",
+      "clients": [
+        "upgrade"
+      ],
+      "faults": [
+        "upgrade-connection",
+        "accept-pad"
+      ]
+    },
+    {
+      "id": "CALLER-STORAGE",
+      "statement": "Reads requests and writes responses in caller-chosen bounded storage, checks storage lengths, and supports larger headers and chunks without legacy caps.",
+      "clients": [
+        "storage-parser",
+        "storage-writer",
+        "storage-text"
+      ],
+      "faults": [
+        "writer-capacity",
+        "switching-exact",
+        "storage-names",
+        "trailer-count"
+      ]
+    },
+    {
+      "id": "HOST",
+      "statement": "Accepts DNS-style ASCII labels including mixed numeric names, and reserves dotted all-numeric hosts after an optional final dot for strict four-octet IPv4, rejecting abbreviated or malformed numeric addresses; it is not a full DNS validator.",
+      "clients": [
+        "request"
+      ],
+      "faults": [
+        "host-numeric"
+      ]
+    }
   ],
   "clients": [
-    { "id": "request", "package": "tests/http", "profiles": ["debug", "optimized"] },
-    { "id": "responses", "package": "tests/http", "main": "tests/http/Responses.ob", "profiles": ["debug", "optimized"] },
-    { "id": "ring", "package": "tests/http", "main": "tests/http/Ring.ob", "profiles": ["heap-free"] },
-    { "id": "large", "package": "tests/http", "main": "tests/http/Large.ob", "profiles": ["heap-free"] },
-    { "id": "loopback", "package": "tests/http", "main": "tests/http/Loopback.ob", "profiles": ["debug"] }
+    {
+      "id": "request",
+      "package": "tests/http",
+      "profiles": [
+        "debug",
+        "optimized"
+      ]
+    },
+    {
+      "id": "responses",
+      "package": "tests/http",
+      "main": "tests/http/Responses.ob",
+      "profiles": [
+        "debug",
+        "optimized"
+      ]
+    },
+    {
+      "id": "ring",
+      "package": "tests/http",
+      "main": "tests/http/Ring.ob",
+      "profiles": [
+        "heap-free"
+      ]
+    },
+    {
+      "id": "large",
+      "package": "tests/http",
+      "main": "tests/http/Large.ob",
+      "profiles": [
+        "heap-free"
+      ]
+    },
+    {
+      "id": "loopback",
+      "package": "tests/http",
+      "main": "tests/http/Loopback.ob",
+      "profiles": [
+        "debug"
+      ]
+    },
+    {
+      "id": "upgrade",
+      "package": "tests/http",
+      "main": "tests/http/Upgrade.ob",
+      "profiles": [
+        "debug",
+        "optimized"
+      ]
+    },
+    {
+      "id": "example-heap-free",
+      "package": "tests/http",
+      "main": "tests/http/Example.ob",
+      "profiles": [
+        "heap-free"
+      ]
+    },
+    {
+      "id": "storage-parser",
+      "package": "tests/http",
+      "main": "tests/http/StorageParser.ob",
+      "profiles": [
+        "debug",
+        "optimized",
+        "heap-free"
+      ]
+    },
+    {
+      "id": "storage-writer",
+      "package": "tests/http",
+      "main": "tests/http/StorageWriter.ob",
+      "profiles": [
+        "debug",
+        "optimized",
+        "heap-free"
+      ]
+    },
+    {
+      "id": "storage-text",
+      "package": "tests/http",
+      "main": "tests/http/StorageText.ob",
+      "profiles": [
+        "debug",
+        "optimized"
+      ]
+    }
   ],
   "faults": [
-    { "id": "request-length", "file": "src/HTTP/Fields.ob", "client": "request",
-      "old": "n := p.length ELSE n := -1", "new": "n := p.length + 1 ELSE n := -1", "caught": {"at": "ASSERT(H.ContentLength(p) = 5)"} },
-    { "id": "names", "file": "src/HTTP/Fields.ob", "client": "request",
-      "old": "(Lower(p.head[part.start + j]) = Lower(name[j]))", "new": "(p.head[part.start + j] = name[j])", "caught": {"at": "T.Header(p, \"x-TAG\", 0, value)"} },
-    { "id": "double-length", "file": "src/HTTP/Head.ob", "client": "request",
-      "old": "IF p.hasLength OR p.chunked OR (i = stop) THEN", "new": "IF p.chunked OR (i = stop) THEN", "caught": {"at": "(code = H.Malformed) OR (code = H.Unsupported)"} },
-    { "id": "response-length", "file": "src/HTTP/ResponseBody.ob", "client": "responses",
-      "old": "count > w.remaining", "new": "count >= w.remaining", "caught": {"at": "ASSERT(H.Write(w, data, 1, LEN(bytes), n) = IO.Ok)"} },
-    { "id": "injection", "file": "src/HTTP/ResponseHead.ob", "client": "responses",
-      "old": "((ch >= 32) & (ch # 127))", "new": "(ch # 127)", "caught": {"at": "ASSERT(code = H.Malformed)"} },
-    { "id": "backpressure", "file": "src/HTTP/Writer.ob", "client": "large",
-      "old": "code := B.Writable(output, part);", "new": "code := B.Writable(output, part); IF code = IO.WouldBlock THEN code := IO.End END;", "caught": {"at": "ASSERT(H.Drain(w, queue, buf, n) = IO.WouldBlock)"} }
+    {
+      "id": "request-length",
+      "file": "src/HTTP.ob",
+      "client": "request",
+      "old": "n := p.length END",
+      "new": "n := p.length + 1 END",
+      "caught": {
+        "at": "ASSERT(H.ContentLength(p) = 5)"
+      }
+    },
+    {
+      "id": "names",
+      "file": "src/HTTP.ob",
+      "client": "request",
+      "old": "(Lower(head[part.start + j]) = Lower(name[j]))",
+      "new": "(head[part.start + j] = name[j])",
+      "caught": {
+        "at": "T.Header(p, hpHead, hpFields, \"x-TAG\", 0, hpScratch, value)"
+      }
+    },
+    {
+      "id": "double-length",
+      "file": "src/HTTP.ob",
+      "client": "request",
+      "old": "IF p.hasLength OR p.chunked OR (i = stop) THEN",
+      "new": "IF p.chunked OR (i = stop) THEN",
+      "caught": {
+        "at": "(code = H.Malformed) OR (code = H.Unsupported)"
+      }
+    },
+    {
+      "id": "response-length",
+      "file": "src/HTTP.ob",
+      "client": "responses",
+      "old": "count > w.remaining",
+      "new": "count >= w.remaining",
+      "caught": {
+        "at": "ASSERT(H.Write(w, backing, data, 1, LEN(bytes), n) = IO.Ok)"
+      }
+    },
+    {
+      "id": "injection",
+      "file": "src/HTTP.ob",
+      "client": "responses",
+      "old": "ch := value[i]; ok := (ch = 9) OR ((ch >= 32) & (ch # 127)); INC(i)",
+      "new": "ch := value[i]; ok := (ch = 9) OR (ch # 127); INC(i)",
+      "caught": {
+        "at": "ASSERT(code = H.Malformed)"
+      }
+    },
+    {
+      "id": "backpressure",
+      "file": "src/HTTP.ob",
+      "client": "large",
+      "old": "code := B.Writable(output, part);",
+      "new": "code := B.Writable(output, part); IF code = IO.WouldBlock THEN code := IO.End END;",
+      "caught": {
+        "at": "ASSERT(H.Drain(w, backing, queue, buf, n) = IO.WouldBlock)"
+      }
+    },
+    {
+      "id": "upgrade-connection",
+      "file": "src/HTTP.ob",
+      "client": "upgrade",
+      "old": "(p.upgradeSeen & p.upgradeConnection & ~p.close)",
+      "new": "(p.upgradeSeen & ~p.close)",
+      "caught": {
+        "at": "ASSERT((rc = H.Malformed) OR (rc = H.Unsupported));"
+      }
+    },
+    {
+      "id": "accept-pad",
+      "file": "src/HTTP.ob",
+      "client": "upgrade",
+      "old": "B64(accept[26]) MOD 4 = 0",
+      "new": "B64(accept[26]) MOD 4 >= 0",
+      "caught": {
+        "at": "accept[26] := 112; ASSERT(H.StartSwitching(w, backing, accept) = H.Malformed);"
+      }
+    },
+    {
+      "id": "writer-capacity",
+      "file": "src/HTTP.ob",
+      "client": "storage-writer",
+      "old": "size := LEN(backing);",
+      "new": "size := 8192;",
+      "caught": {
+        "at": "ASSERT((written = 70000) & (H.Pending(w) = 70009));"
+      }
+    },
+    {
+      "id": "switching-exact",
+      "file": "src/HTTP.ob",
+      "client": "storage-writer",
+      "old": "ELSIF LEN(backing) < 129 THEN rc := TooLarge",
+      "new": "ELSIF LEN(backing) <= 129 THEN rc := TooLarge",
+      "caught": {
+        "at": "ASSERT(H.StartSwitching(w, storage, accept) = IO.Ok);"
+      }
+    },
+    {
+      "id": "storage-names",
+      "file": "src/HTTP.ob",
+      "client": "storage-parser",
+      "old": "(Lower(head[part.start + j]) = Lower(name[j]))",
+      "new": "(head[part.start + j] = name[j])",
+      "caught": {
+        "at": "ASSERT(HTTP.Header(p, head, fields, host, 4, 0, value));"
+      }
+    },
+    {
+      "id": "trailer-count",
+      "file": "src/HTTP.ob",
+      "client": "storage-parser",
+      "old": "p.trailerCount >= p.maxTrailerFields",
+      "new": "p.trailerCount > p.maxTrailerFields",
+      "caught": {
+        "at": "ASSERT((HTTP.Feed(p, head, fields, line, wire, pos, used - pos, n, body) = HTTP.TooLarge) & (n > 0))"
+      }
+    },
+    {
+      "id": "host-numeric",
+      "file": "src/HTTP.ob",
+      "client": "request",
+      "old": "IF ok & numeric & (dots > 0) THEN ok := HostFour(data, first, stop) END;",
+      "new": "IF ok & numeric & (dots = 3) THEN ok := HostFour(data, first, stop) END;",
+      "caught": {
+        "at": "ASSERT(Drive(p, wire, used) = H.Malformed);"
+      }
+    }
   ],
-  "example": { "package": "examples", "main": "examples/Main.ob", "profile": "heap-free" }
+  "example": {
+    "package": "examples",
+    "main": "examples/src/Main.ob",
+    "profile": "optimized"
+  },
+  "performance": [
+    {
+      "id": "request",
+      "statement": "Provisional target: parse at least 1000 batches of 1000 short requests per second.",
+      "package": "benchmarks",
+      "unit": "thousand requests",
+      "small": 1000,
+      "large": 4000,
+      "at_least": 1000,
+      "memory_kb": 4000
+    }
+  ],
+  "jobs": [
+    {
+      "id": "request",
+      "ask": "Read GET /health HTTP/1.1 with Host: a and print its target. Use the supplied input bytes as the request; print exactly the expected bytes, without an extra newline.",
+      "input": "GET /health HTTP/1.1\r\nHost: a\r\n\r\n",
+      "expect": "/health"
+    },
+    {
+      "id": "response",
+      "ask": "Write a 200 response with Content-Length 0. Print exactly the expected response bytes, including CRLF and without an extra newline.",
+      "input": "",
+      "expect": "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+    },
+    {
+      "id": "ambiguous",
+      "ask": "Reject a request with two Content-Length fields and print rejected. Use the supplied input bytes as the request; print exactly the expected bytes, without an extra newline.",
+      "input": "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+      "expect": "rejected"
+    },
+    {
+      "id": "caller-storage",
+      "ask": "Use caller-owned HTTP parser head, field and chunk-line arrays to parse a GET request and print its target. Use the supplied input bytes as the request; print exactly the expected bytes, without an extra newline.",
+      "input": "GET /new HTTP/1.1\r\nHost: a\r\n\r\n",
+      "expect": "/new"
+    }
+  ],
+  "unnoticed": [
+    {
+      "file": "src/HTTP.ob",
+      "was": "WHILE (shift > 0) & (ASR(text, shift) = 0) DO DEC(shift, 8) END;",
+      "now": "WHILE (shift >= 0) & (ASR(text, shift) = 0) DO DEC(shift, 8) END;",
+      "why": "PackedCore is private, and every call in src/HTTP.ob passes a nonzero literal. At shift zero ASR(text, 0) is therefore nonzero, so the additional equality case cannot execute."
+    },
+    {
+      "file": "src/HTTP.ob",
+      "was": "ok := (pos < stop) & (data[pos] = 47);",
+      "now": "ok := (pos <= stop) & (data[pos] = 47);",
+      "why": "Origin is called only by RequestLineCore with stop at the separating space or the request-line CR, both retained in head and neither slash. When pos equals stop both expressions yield FALSE; otherwise the comparisons agree."
+    },
+    {
+      "file": "src/HTTP.ob",
+      "was": "IF count < size THEN size := count END;",
+      "now": "IF count <= size THEN size := count END;",
+      "why": "Both occurrences in WriteCore differ only when count equals size; assigning count in that case leaves size unchanged, so all subsequent behavior is identical."
+    },
+    {
+      "file": "src/HTTP.ob",
+      "was": "ELSIF valid & (i < stop) THEN",
+      "now": "ELSIF valid & (i <= stop) THEN",
+      "why": "In RequestLineCore the only new case is i = stop. Incrementing i makes stop - i = -1; Named with VersionName requires count 8, and the alternate version test also requires 8. Neither matches, so status remains Malformed and the parser refuses the request exactly as before."
+    },
+    {
+      "file": "src/HTTP.ob",
+      "was": "WHILE (pos < stop) & HeadHex(data[pos]) DO INC(pos) END;",
+      "now": "WHILE (pos <= stop) & HeadHex(data[pos]) DO INC(pos) END;",
+      "why": "HostSix is called only after HostAuthority finds a closing bracket. Its stop indexes that bracket, which is not hexadecimal, so the extra iteration cannot advance pos or change the result."
+    },
+    {
+      "file": "src/HTTP.ob",
+      "was": "WHILE (i < stop) & (data[i] # 93) DO INC(i) END;",
+      "now": "WHILE (i <= stop) & (data[i] # 93) DO INC(i) END;",
+      "why": "HostAuthority receives a retained header value with stop at trailing whitespace or the retained CR. If no closing bracket occurs before stop, the extra iteration can only pass that whitespace or CR; i is then greater than stop and the subsequent i < stop check still rejects the authority. The delimiter is in the head array."
+    },
+    {
+      "file": "src/HTTP.ob",
+      "was": "WHILE (i < stop) & Token(head[i]) DO INC(i) END;",
+      "now": "WHILE (i <= stop) & Token(head[i]) DO INC(i) END;",
+      "why": "In HeadFieldCore and RequestLineCore, stop indexes the retained line-ending CR. In ConnectionListCore it indexes either trimmed whitespace or that CR. None is a token, so the extra equality case cannot advance i in any occurrence."
+    }
+  ]
 }

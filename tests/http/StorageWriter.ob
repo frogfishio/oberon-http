@@ -1,0 +1,112 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
+MODULE Main;
+IMPORT H := HTTP, IO, B := IO.Buffered;
+
+PROCEDURE Exact;
+VAR w: H.Writer; short: ARRAY 37 OF BYTE; storage: ARRAY 38 OF BYTE;
+    output: ARRAY 38 OF BYTE; n, used: INTEGER;
+BEGIN
+  short[0] := 77;
+  ASSERT(H.StartFixed(w, short, 200, 0, FALSE) = H.TooLarge);
+  ASSERT((short[0] = 77) & (H.Pending(w) = 0));
+  ASSERT(H.StartFixed(w, storage, 200, 0, FALSE) = IO.Ok);
+  ASSERT(H.EndHeaders(w, storage) = IO.Ok);
+  ASSERT(H.Pending(w) = 38);
+  used := 0;
+  WHILE H.Pending(w) > 0 DO
+    ASSERT(H.Pull(w, storage, output, used, 1, n) = IO.Ok); INC(used, n)
+  END;
+  ASSERT((used = 38) & (output[0] = 72) & (output[37] = 10));
+  ASSERT(H.EndResponse(w, storage) = IO.Ok); ASSERT(H.Sent(w));
+  ASSERT(H.StartEmpty(w, storage, 204, FALSE) = IO.Ok);
+  ASSERT(H.EndHeaders(w, storage) = IO.Ok);
+  ASSERT(H.Pull(w, short, output, 0, 1, n) = H.InvalidRange);
+  ASSERT(H.Pending(w) > 0)
+END Exact;
+
+PROCEDURE Switching;
+VAR w: H.Writer; short: ARRAY 128 OF BYTE; storage, output: ARRAY 129 OF BYTE;
+    accept: ARRAY 28 OF BYTE; token: ARRAY 29 OF CHAR; n: INTEGER;
+BEGIN
+  token := "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+  FOR n := 0 TO 27 DO accept[n] := ORD(token[n]) END;
+  short[0] := 88;
+  ASSERT(H.StartSwitching(w, short, accept) = H.TooLarge);
+  ASSERT((short[0] = 88) & (H.Pending(w) = 0));
+  ASSERT(H.StartSwitching(w, storage, accept) = IO.Ok);
+  ASSERT(H.Pending(w) = 129);
+  ASSERT(H.Pull(w, storage, output, 0, 129, n) = IO.Ok);
+  ASSERT((n = 129) & H.Sent(w) & (output[0] = 72) & (output[128] = 10));
+  ASSERT(H.StartHead(w, storage, 200, 3, FALSE) = IO.Ok);
+  ASSERT(H.EndHeaders(w, storage) = IO.Ok)
+END Switching;
+
+PROCEDURE Large;
+VAR w: H.Writer; storage: ARRAY 70032 OF BYTE; wrong: ARRAY 1 OF BYTE;
+    src: ARRAY 70000 OF BYTE; output: ARRAY 16 OF BYTE; field: ARRAY 1 OF BYTE;
+    long: ARRAY 5000 OF BYTE; queue: B.Buffer; ring: ARRAY 8 OF BYTE;
+    i, n, written, before: INTEGER;
+BEGIN
+  field[0] := 120; FOR i := 0 TO LEN(long)-1 DO long[i] := 97 END;
+  FOR i := 0 TO LEN(src)-1 DO src[i] := i MOD 251 END;
+  ASSERT(H.StartChunked(w, storage, 200, FALSE) = IO.Ok);
+  FOR i := 1 TO 70 DO ASSERT(H.AddHeader(w, storage, field, 1, field, 0, 1) = IO.Ok) END;
+  ASSERT(H.AddHeader(w, storage, field, 1, long, 0, LEN(long)) = IO.Ok);
+  ASSERT(H.EndHeaders(w, storage) = IO.Ok); B.Init(queue, ring);
+  before := H.Pending(w);
+  ASSERT(H.Drain(w, wrong, queue, ring, n) = H.InvalidRange);
+  ASSERT((n = 0) & (H.Pending(w) = before));
+  WHILE H.Pending(w) > 0 DO
+    ASSERT(H.Pull(w, storage, output, 0, LEN(output), n) = IO.Ok); ASSERT(n > 0)
+  END;
+  ASSERT(H.Write(w, storage, src, 0, LEN(src), written) = IO.Ok);
+  ASSERT((written = 70000) & (H.Pending(w) = 70009));
+  ASSERT((storage[0] = 49) & (storage[1] = 49) & (storage[2] = 49) & (storage[3] = 55) & (storage[4] = 48));
+  ASSERT((storage[5] = 13) & (storage[6] = 10) & (storage[7] = src[0]) & (storage[70006] = src[69999]));
+  WHILE H.Pending(w) > 0 DO
+    ASSERT(H.Drain(w, storage, queue, ring, n) = IO.Ok); ASSERT(n > 0); ASSERT(B.Consume(queue, n))
+  END;
+  ASSERT(H.EndResponse(w, storage) = IO.Ok);
+  ASSERT(H.Pull(w, storage, output, 0, LEN(output), n) = IO.Ok);
+  ASSERT((n = 5) & H.Sent(w) & (output[0] = 48) & (output[4] = 10))
+END Large;
+
+PROCEDURE PartialChunk;
+VAR w: H.Writer; storage: ARRAY 65544 OF BYTE; src: ARRAY 70000 OF BYTE;
+    output: ARRAY 128 OF BYTE; n, used: INTEGER;
+BEGIN
+  ASSERT(H.StartChunked(w, storage, 200, FALSE) = IO.Ok);
+  ASSERT(H.EndHeaders(w, storage) = IO.Ok);
+  WHILE H.Pending(w) > 0 DO ASSERT(H.Pull(w, storage, output, 0, LEN(output), n) = IO.Ok) END;
+  ASSERT(H.Write(w, storage, src, 0, LEN(src), used) = IO.Ok);
+  ASSERT((used = 65535) & (H.Pending(w) = 65543));
+  ASSERT((storage[0] = 102) & (storage[1] = 102) & (storage[2] = 102) & (storage[3] = 102))
+END PartialChunk;
+
+(* A full output cannot change the state error while a head is building. *)
+PROCEDURE BuildingDrain;
+VAR w: H.Writer; backing: ARRAY 64 OF BYTE; ring, one: ARRAY 1 OF BYTE;
+    queue: B.Buffer; n: INTEGER;
+BEGIN
+  B.Init(queue, ring); one[0] := 65;
+  ASSERT(B.WriteSome(queue, ring, one, 0, 1, n) = IO.Ok); ASSERT(n = 1);
+  ASSERT(H.StartFixed(w, backing, 200, 0, FALSE) = IO.Ok);
+  ASSERT(H.Drain(w, backing, queue, ring, n) = H.BadState); ASSERT(n = 0)
+END BuildingDrain;
+
+(* Closing response preflight must reserve its complete mandatory head. *)
+PROCEDURE CloseCapacity;
+VAR w: H.Writer; short: ARRAY 56 OF BYTE; exact: ARRAY 57 OF BYTE;
+BEGIN
+  short[0] := 77;
+  ASSERT(H.StartFixed(w, short, 200, 0, TRUE) = H.TooLarge);
+  ASSERT((short[0] = 77) & (H.Pending(w) = 0));
+  ASSERT(H.StartFixed(w, exact, 200, 0, TRUE) = IO.Ok);
+  ASSERT(H.EndHeaders(w, exact) = IO.Ok); ASSERT(H.Pending(w) = LEN(exact))
+END CloseCapacity;
+
+PROCEDURE main(): INTEGER;
+BEGIN Exact; Switching; Large; PartialChunk; BuildingDrain; CloseCapacity
+RETURN 0 END main;
+END Main.

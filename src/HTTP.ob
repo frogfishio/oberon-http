@@ -1,10 +1,12 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE HTTP;
-IMPORT Bytes;
+IMPORT Bytes, IO, B := IO.Buffered;
+
 
 CONST
   NeedMore* = 32; Headers* = 33; Body* = 34; Done* = 35; End* = 36;
   InvalidRange* = 37; Malformed* = 38; TooLarge* = 39; Unsupported* = 40; Truncated* = 41;
-  MaxHead* = 8192; MaxFields* = 64; MaxLine* = 4096; MaxChunkLine* = 1024;
 
   HeadState = 0; FixedState = 1; SizeState = 2; DataState = 3; CRState = 4;
   LFState = 5; TrailerState = 6; CompleteState = 7; ErrorState = 8;
@@ -12,20 +14,37 @@ CONST
   CloseName = 5; ChunkedName = 6; OptionsName = 7; VersionName = 8;
   TrailerName = 9; UpgradeName = 10; ExpectName = 11; TEName = 12; ConnectName = 13;
 
+
+  BadState* = 42; LengthMismatch* = 43;
+  Idle = 0; Building = 1; Streaming = 2; Ending = 3; SentState = 4;
+  FixedMode = 1; ChunkMode = 2; EmptyMode = 3; HeadMode = 4;
+  KeepAliveName = 14; ProxyConnectionName = 15;
+
+  LengthBytes = 18; ChunkedBytes = 28; CloseBytes = 19;
+
 TYPE
-  Field = RECORD name, value: Bytes.Range END;
+  (** Caller-owned header slots; contents belong to the parser. *)
+  Field* = RECORD name, value: Bytes.Range END;
+
+(** Compact request parser state for caller-owned storage. *)
   Parser* = RECORD
-    head: ARRAY MaxHead OF BYTE;
-    fields: ARRAY MaxFields OF Field;
     method, target: Bytes.Range;
     used, first, fieldCount, state, error, limit, length, remaining, total: INTEGER;
-    sawCR, host, hasLength, chunked, close, ready: BOOLEAN;
-    line: ARRAY MaxChunkLine OF BYTE;
-    lineUsed, trailerBytes, trailerCount: INTEGER
+    sawCR, host, hasLength, chunked, close, ready, initialized: BOOLEAN;
+    upgradeMode, upgradeSeen, upgradeConnection, upgradeReady: BOOLEAN;
+    lineUsed, trailerBytes, trailerCount: INTEGER;
+    headLength, fieldLength, lineLength, maxLine, maxTrailerBytes, maxTrailerFields: INTEGER
   END;
 
-(* Rewind the live intervals. No clearing pass over the backing arrays. *)
-PROCEDURE Reset*(VAR p: Parser; maxBody: INTEGER): BOOLEAN;
+  (** Compact writer state paired with caller-owned output storage. *)
+  Writer* = RECORD
+    state, mode, used, offset, remaining, reserved, capacity: INTEGER;
+    close, counting: BOOLEAN
+  END;
+
+
+(** Reset a request parser with the given body limit. *)
+PROCEDURE ResetCore(VAR p: Parser; maxBody: INTEGER): BOOLEAN;
 BEGIN
   IF maxBody >= 0 THEN
     p.used := 0; p.first := 0; p.fieldCount := 0;
@@ -33,26 +52,990 @@ BEGIN
     p.length := 0; p.remaining := 0; p.total := 0;
     p.sawCR := FALSE; p.host := FALSE; p.hasLength := FALSE;
     p.chunked := FALSE; p.close := FALSE; p.ready := FALSE;
+    p.upgradeMode := FALSE; p.upgradeSeen := FALSE; p.upgradeConnection := FALSE; p.upgradeReady := FALSE;
     p.lineUsed := 0; p.trailerBytes := 0; p.trailerCount := 0
   END;
   RETURN maxBody >= 0
-END Reset;
+END ResetCore;
 
-PROCEDURE Reject(VAR p: Parser; code: INTEGER);
-BEGIN p.ready := FALSE; p.error := code; p.state := ErrorState END Reject;
 
-PROCEDURE HeadByte(VAR p: Parser; ch: INTEGER): INTEGER;
+(* Mark a parser error terminal and clear header readiness. *)
+PROCEDURE RejectCore(VAR p: Parser; code: INTEGER);
+BEGIN p.ready := FALSE; p.error := code; p.state := ErrorState END RejectCore;
+
+
+(* Recognize HTTP space or horizontal tab. *)
+PROCEDURE White(ch: INTEGER): BOOLEAN;
+BEGIN RETURN (ch = 32) OR (ch = 9) END White;
+
+
+(* Fold an ASCII uppercase byte for case-insensitive comparison. *)
+PROCEDURE Lower(ch: INTEGER): INTEGER;
+BEGIN
+  IF (ch >= 65) & (ch <= 90) THEN INC(ch, 32) END;
+  RETURN ch
+END Lower;
+
+
+(* Recognize an HTTP token byte. *)
+PROCEDURE Token(ch: INTEGER): BOOLEAN;
+BEGIN
+  RETURN ((ch >= 48) & (ch <= 57)) OR ((ch >= 65) & (ch <= 90))
+      OR ((ch >= 97) & (ch <= 122)) OR (ch = 33) OR ((ch >= 35) & (ch <= 39))
+      OR (ch = 42) OR (ch = 43) OR (ch = 45) OR (ch = 46)
+      OR ((ch >= 94) & (ch <= 96)) OR (ch = 124) OR (ch = 126)
+END Token;
+
+
+
+(* Recognize a decimal digit. *)
+PROCEDURE HeadDigit(c: INTEGER): BOOLEAN;
+BEGIN RETURN (c >= 48) & (c <= 57) END HeadDigit;
+
+
+(* Parse the decimal content length without overflow. LIMITS.md#integer-range *)
+PROCEDURE HeadLengthCore(VAR p: Parser; VAR head: ARRAY OF BYTE; i, stop: INTEGER): INTEGER;
+VAR n, d, status: INTEGER;
+BEGIN
+  status := NeedMore; n := 0;
+  IF p.hasLength OR p.chunked OR (i = stop) THEN status := Malformed END;
+  WHILE (status = NeedMore) & (i < stop) DO
+    d := head[i] - 48;
+    IF (d < 0) OR (d > 9) THEN status := Malformed
+    ELSIF n > (9223372036854775807 - d) DIV 10 THEN status := TooLarge
+    ELSE n := n * 10 + d
+    END;
+    INC(i)
+  END;
+  IF status = NeedMore THEN p.hasLength := TRUE; p.length := n END;
+  RETURN status
+END HeadLengthCore;
+
+
+
+
+(* Decode a hexadecimal chunk-size digit. *)
+PROCEDURE ChunkDigit(ch: INTEGER): INTEGER;
+VAR d: INTEGER;
+BEGIN
+  IF (ch >= 48) & (ch <= 57) THEN d := ch - 48
+  ELSIF (ch >= 65) & (ch <= 70) THEN d := ch - 55
+  ELSIF (ch >= 97) & (ch <= 102) THEN d := ch - 87
+  ELSE d := -1
+  END;
+  RETURN d
+END ChunkDigit;
+
+
+(* Recognize an allowed chunk-line byte. *)
+PROCEDURE ChunkText(ch: INTEGER): BOOLEAN;
+BEGIN RETURN (ch = 9) OR ((ch >= 32) & (ch # 127)) END ChunkText;
+
+
+
+(* Append one byte or count it during preflight. *)
+PROCEDURE PutByteCore(VAR w: Writer; VAR backing: ARRAY OF BYTE; ch: INTEGER);
+BEGIN IF ~w.counting THEN backing[w.used] := ch END; INC(w.used) END PutByteCore;
+
+
+(* Count the digits needed for a nonnegative value. *)
+PROCEDURE Digits(value, base: INTEGER): INTEGER;
+VAR size: INTEGER;
+BEGIN
+  size := 1;
+  WHILE value >= base DO value := value DIV base; INC(size) END;
+  RETURN size
+END Digits;
+
+
+(* Decode one standard Base64 alphabet byte. *)
+PROCEDURE B64(ch: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := -1;
+  IF (ch >= 65) & (ch <= 90) THEN n := ch-65
+  ELSIF (ch >= 97) & (ch <= 122) THEN n := ch-97+26
+  ELSIF (ch >= 48) & (ch <= 57) THEN n := ch-48+52
+  ELSIF ch = 43 THEN n := 62 ELSIF ch = 47 THEN n := 63 END
+RETURN n END B64;
+
+
+(* Nothing is visible until the caller has validated the entire head. *)
+(** Return the number of bytes waiting to be pulled. *)
+PROCEDURE PendingCore(w: Writer): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  n := 0;
+  IF (w.state = Streaming) OR (w.state = Ending) THEN n := w.used - w.offset END;
+  RETURN n
+END PendingCore;
+
+
+(** Report whether response output is complete. *)
+PROCEDURE SentCore(w: Writer): BOOLEAN;
+BEGIN RETURN w.state = SentState END SentCore;
+
+
+
+
+(* Compare ASCII in blocks of up to eight bytes, without creating a
+   managed literal for each field. Length and every byte must match. *)
+PROCEDURE Named(data: ARRAY OF BYTE; start, count, kind: INTEGER): BOOLEAN;
+VAR a, b, c, n, i, ch, expected: INTEGER; ok, exact: BOOLEAN;
+BEGIN
+  IF kind = HostName THEN
+    (* host *) n := 4; a := 686F7374H
+  ELSIF kind = LengthName THEN
+    (* content-length *) n := 14; a := 636F6E74656E742DH; b := 6C656E677468H
+  ELSIF kind = TransferName THEN
+    (* transfer-encoding *) n := 17; a := 7472616E73666572H; b := 2D656E636F64696EH; c := 67H
+  ELSIF kind = ConnectionName THEN
+    (* connection *) n := 10; a := 636F6E6E65637469H; b := 6F6EH
+  ELSIF kind = CloseName THEN
+    (* close *) n := 5; a := 636C6F7365H
+  ELSIF kind = ChunkedName THEN
+    (* chunked *) n := 7; a := 6368756E6B6564H
+  ELSIF kind = OptionsName THEN
+    (* OPTIONS *) n := 7; a := 4F5054494F4E53H
+  ELSIF kind = VersionName THEN
+    (* HTTP/1.1 *) n := 8; a := 485454502F312E31H
+  ELSIF kind = TrailerName THEN
+    (* trailer *) n := 7; a := 747261696C6572H
+  ELSIF kind = UpgradeName THEN
+    (* upgrade *) n := 7; a := 75706772616465H
+  ELSIF kind = ExpectName THEN
+    (* expect *) n := 6; a := 657870656374H
+  ELSIF kind = TEName THEN
+    (* te *) n := 2; a := 7465H
+  ELSIF kind = ConnectName THEN
+    (* CONNECT *) n := 7; a := 434F4E4E454354H
+  ELSIF kind = KeepAliveName THEN
+    (* keep-alive *) n := 10; a := 6B6565702D616C69H; b := 7665H
+  ELSIF kind = ProxyConnectionName THEN
+    (* proxy-connection *) n := 16; a := 70726F78792D636FH; b := 6E6E656374696F6EH
+  ELSE n := -1
+  END;
+  exact := (kind = OptionsName) OR (kind = VersionName) OR (kind = ConnectName);
+  ok := count = n; i := count;
+  WHILE ok & (i > 0) DO
+    DEC(i); ch := data[start + i];
+    IF ~exact THEN ch := Lower(ch) END;
+    IF i < 8 THEN expected := a MOD 256; a := ASR(a, 8)
+    ELSIF i < 16 THEN expected := b MOD 256; b := ASR(b, 8)
+    ELSE expected := c MOD 256; c := ASR(c, 8)
+    END;
+    ok := ch = expected
+  END;
+  RETURN ok
+END Named;
+
+
+(* Recognize an ASCII hexadecimal digit. *)
+PROCEDURE HeadHex(c: INTEGER): BOOLEAN;
+BEGIN RETURN HeadDigit(c) OR ((Lower(c) >= 97) & (Lower(c) <= 102)) END HeadHex;
+
+
+(* Recognize an ASCII letter. *)
+PROCEDURE HeadLetter(c: INTEGER): BOOLEAN;
+BEGIN RETURN (Lower(c) >= 97) & (Lower(c) <= 122) END HeadLetter;
+
+
+(* Check literals directly in the retained bytes. No temporary STRING.  LIMITS.md#host-syntax *)
+PROCEDURE HostFour(data: ARRAY OF BYTE; pos, stop: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN; parts, start, value: INTEGER;
+BEGIN
+  ok := TRUE; parts := 0;
+  WHILE ok & (parts < 4) DO
+    start := pos; value := 0;
+    WHILE (pos < stop) & HeadDigit(data[pos]) & (pos - start < 3) DO
+      value := value * 10 + data[pos] - 48; INC(pos)
+    END;
+    INC(parts);
+    ok := (pos > start) & (value <= 255) & ((pos = start + 1) OR (data[start] # 48));
+    IF parts < 4 THEN ok := ok & (pos < stop) & (data[pos] = 46); INC(pos) END
+  END;
+  RETURN ok & (pos = stop)
+END HostFour;
+
+
+(* Compare an upgrade value with the websocket token. *)
+PROCEDURE WebSocketValue(data: ARRAY OF BYTE; start, count: INTEGER): BOOLEAN;
+BEGIN
+  RETURN (count = 9) & (Lower(data[start]) = 119) & (Lower(data[start+1]) = 101) &
+    (Lower(data[start+2]) = 98) & (Lower(data[start+3]) = 115) & (Lower(data[start+4]) = 111) &
+    (Lower(data[start+5]) = 99) & (Lower(data[start+6]) = 107) & (Lower(data[start+7]) = 101) & (Lower(data[start+8]) = 116)
+END WebSocketValue;
+
+
+(* A quoted pair consumes both characters, including an escaped quote. *)
+PROCEDURE ChunkQuoted(data: ARRAY OF BYTE; VAR i: INTEGER; stop: INTEGER): BOOLEAN;
+VAR ok, closed: BOOLEAN;
+BEGIN
+  INC(i); ok := TRUE; closed := FALSE;
+  WHILE ok & ~closed & (i < stop) DO
+    IF data[i] = 34 THEN closed := TRUE
+    ELSE
+      IF data[i] = 92 THEN INC(i) END;
+      ok := (i < stop) & ChunkText(data[i])
+    END;
+    IF ok THEN INC(i) END
+  END;
+  RETURN ok & closed
+END ChunkQuoted;
+
+
+(* Consume a nonempty chunk-extension token. *)
+PROCEDURE ChunkToken(data: ARRAY OF BYTE; VAR i: INTEGER; stop: INTEGER): BOOLEAN;
+VAR first: INTEGER;
+BEGIN
+  first := i;
+  WHILE (i < stop) & Token(data[i]) DO INC(i) END;
+  RETURN i > first
+END ChunkToken;
+
+
+(* Write a nonnegative number backwards into its reserved digit span. *)
+PROCEDURE PutNumberCore(VAR w: Writer; VAR backing: ARRAY OF BYTE; value, base: INTEGER);
+VAR i, d: INTEGER;
+BEGIN
+  INC(w.used, Digits(value, base));
+  i := w.used;
+  REPEAT
+    DEC(i); d := value MOD base; value := value DIV base;
+    IF d < 10 THEN backing[i] := 48 + d ELSE backing[i] := 87 + d END
+  UNTIL value = 0
+END PutNumberCore;
+
+
+(* Transfer ownership of one prefix to caller storage. If the transport
+   stalls the caller retains that prefix until the transport accepts it. *)
+(** Copy pending output into caller storage. *)
+PROCEDURE PullCore(VAR w: Writer; VAR backing: ARRAY OF BYTE; VAR dst: ARRAY OF BYTE; start, count: INTEGER;
+                VAR n: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  n := 0;
+  IF ~Bytes.ValidRange(LEN(dst), start, count) THEN code := InvalidRange
+  ELSIF (w.state = Idle) OR (w.state = Building) THEN code := BadState
+  ELSIF w.state = SentState THEN code := IO.End
+  ELSIF PendingCore(w) = 0 THEN code := IO.WouldBlock
+  ELSE
+    n := PendingCore(w); IF count < n THEN n := count END;
+    ASSERT(Bytes.Copy(backing, w.offset, n, dst, start));
+    INC(w.offset, n);
+    IF (w.offset = w.used) & (w.state = Ending) THEN w.state := SentState END;
+    code := IO.Ok
+  END;
+  RETURN code
+END PullCore;
+
+
+
+(* Wire lengths include CRLF. LengthBytes excludes the decimal digits. *)
+
+
+(* Up to eight ASCII bytes, most significant first. The wire constants
+   below never contain NUL and need no managed string storage. *)
+PROCEDURE PackedCore(VAR w: Writer; VAR backing: ARRAY OF BYTE; text: INTEGER);
+VAR shift: INTEGER;
+BEGIN
+  shift := 56;
+  WHILE (shift > 0) & (ASR(text, shift) = 0) DO DEC(shift, 8) END;
+  WHILE shift >= 0 DO
+    PutByteCore(w, backing, ASR(text, shift) MOD 256); DEC(shift, 8)
+  END
+END PackedCore;
+
+
+(* Append a carriage-return and line-feed pair. *)
+PROCEDURE HeadCRLFCore(VAR w: Writer; VAR backing: ARRAY OF BYTE);
+BEGIN PutByteCore(w, backing, 13); PutByteCore(w, backing, 10) END HeadCRLFCore;
+
+
+(** Finish a response body. *)
+PROCEDURE EndResponseCore(VAR w: Writer; VAR backing: ARRAY OF BYTE): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF w.state # Streaming THEN code := BadState
+  ELSIF PendingCore(w) # 0 THEN code := IO.WouldBlock
+  ELSIF (w.mode = FixedMode) & (w.remaining # 0) THEN code := LengthMismatch
+  ELSE
+    IF w.mode = ChunkMode THEN
+      w.used := 0; w.offset := 0;
+      PutByteCore(w, backing, 48); PutByteCore(w, backing, 13); PutByteCore(w, backing, 10);
+      PutByteCore(w, backing, 13); PutByteCore(w, backing, 10);
+      w.state := Ending
+    ELSE w.state := SentState
+    END;
+    code := IO.Ok
+  END;
+  RETURN code
+END EndResponseCore;
+
+
+(* Origin-form permits pchar, slash and the query delimiter. Keep escapes
+   encoded so a later URI layer decides how to interpret them. *)
+PROCEDURE Origin(data: ARRAY OF BYTE; pos, stop: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN; c: INTEGER;
+BEGIN
+  ok := (pos < stop) & (data[pos] = 47);
+  WHILE ok & (pos < stop) DO
+    c := data[pos]; INC(pos);
+    IF c = 37 THEN
+      ok := (pos + 2 <= stop) & HeadHex(data[pos]) & HeadHex(data[pos + 1]);
+      INC(pos, 2)
+    ELSE
+      ok := HeadLetter(c) OR HeadDigit(c) OR (c = 33) OR (c = 36) OR (c = 38)
+            OR ((c >= 39) & (c <= 47)) OR (c = 58) OR (c = 59) OR (c = 61)
+            OR (c = 63) OR (c = 64) OR (c = 95) OR (c = 126)
+    END
+  END;
+  RETURN ok
+END Origin;
+
+
+(* Validate an IPv6 address literal. LIMITS.md#host-syntax *)
+PROCEDURE HostSix(data: ARRAY OF BYTE; pos, stop: INTEGER): BOOLEAN;
+VAR ok, gap: BOOLEAN; groups, start: INTEGER;
+BEGIN
+  groups := 0; gap := FALSE; ok := pos < stop;
+  IF ok & (data[pos] = 58) THEN
+    gap := (pos + 1 < stop) & (data[pos + 1] = 58); ok := gap; INC(pos, 2)
+  END;
+  WHILE ok & (pos < stop) DO
+    start := pos;
+    WHILE (pos < stop) & HeadHex(data[pos]) DO INC(pos) END;
+    IF (pos < stop) & (data[pos] = 46) THEN
+      ok := HostFour(data, start, stop); INC(groups, 2); pos := stop
+    ELSE
+      ok := (pos > start) & (pos - start <= 4); INC(groups);
+      IF ok & (pos < stop) THEN
+        ok := (data[pos] = 58) & (pos + 1 < stop); INC(pos);
+        IF ok & (data[pos] = 58) THEN ok := ~gap; gap := TRUE; INC(pos) END
+      END
+    END
+  END;
+  RETURN ok & ((gap & (groups < 8)) OR (~gap & (groups = 8)))
+END HostSix;
+
+
+(* Validate DNS host labels and their lengths. LIMITS.md#host-syntax *)
+PROCEDURE HostLabels(data: ARRAY OF BYTE; pos, stop: INTEGER): BOOLEAN;
+VAR first, label, c, dots: INTEGER; ok, numeric: BOOLEAN;
+BEGIN
+  first := pos; dots := 0; numeric := TRUE;
+  IF (pos < stop) & (data[stop - 1] = 46) THEN DEC(stop) END;
+  ok := (pos < stop) & (stop - pos <= 253);
+  WHILE ok & (pos < stop) DO
+    label := pos;
+    WHILE ok & (pos < stop) & (data[pos] # 46) DO
+      c := data[pos]; numeric := numeric & HeadDigit(c);
+      ok := HeadLetter(c) OR HeadDigit(c) OR ((pos > label) & (c = 45)); INC(pos)
+    END;
+    ok := ok & (pos > label) & (pos - label <= 63) & (data[pos - 1] # 45);
+    IF pos < stop THEN INC(pos); INC(dots); ok := ok & (pos < stop) END
+  END;
+  IF ok & numeric & (dots > 0) THEN ok := HostFour(data, first, stop) END;
+  RETURN ok
+END HostLabels;
+
+
+(* Validate connection tokens and record close and upgrade options. *)
+PROCEDURE ConnectionListCore(VAR p: Parser; VAR head: ARRAY OF BYTE; i, stop: INTEGER): BOOLEAN;
+VAR start, count: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := i < stop;
+  WHILE ok & (i < stop) DO
+    WHILE (i < stop) & White(head[i]) DO INC(i) END;
+    start := i;
+    WHILE (i < stop) & Token(head[i]) DO INC(i) END;
+    count := i - start;
+    ok := (count > 0) & ~Named(head, start, count, HostName)
+          & ~Named(head, start, count, LengthName)
+          & ~Named(head, start, count, TransferName)
+          & ~Named(head, start, count, TrailerName)
+          & ~Named(head, start, count, ConnectionName);
+    IF Named(head, start, count, CloseName) THEN p.close := TRUE END;
+    IF Named(head, start, count, UpgradeName) THEN p.upgradeConnection := TRUE END;
+    WHILE (i < stop) & White(head[i]) DO INC(i) END;
+    IF i < stop THEN ok := ok & (head[i] = 44) & (i + 1 < stop); INC(i) END
+  END;
+  RETURN ok
+END ConnectionListCore;
+
+
+(* Whitespace is allowed before separators but never at the end of a line. *)
+PROCEDURE ChunkExtensions(data: ARRAY OF BYTE; i, stop: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN; j: INTEGER;
+BEGIN
+  ok := TRUE;
+  WHILE ok & (i < stop) DO
+    WHILE (i < stop) & White(data[i]) DO INC(i) END;
+    ok := (i < stop) & (data[i] = 59);
+    IF ok THEN
+      INC(i);
+      WHILE (i < stop) & White(data[i]) DO INC(i) END;
+      ok := ChunkToken(data, i, stop);
+      j := i;
+      WHILE (j < stop) & White(data[j]) DO INC(j) END;
+      IF ok & (j < stop) & (data[j] = 61) THEN
+        i := j + 1;
+        WHILE (i < stop) & White(data[i]) DO INC(i) END;
+        IF (i < stop) & (data[i] = 34) THEN ok := ChunkQuoted(data, i, stop)
+        ELSE ok := ChunkToken(data, i, stop)
+        END
+      END
+    END
+  END;
+  RETURN ok
+END ChunkExtensions;
+
+
+(* The caller selects the trailer count. *)
+PROCEDURE ChunkTrailerCore(VAR p: Parser; VAR line: ARRAY OF BYTE): INTEGER;
+VAR i, code: INTEGER;
+BEGIN
+  code := NeedMore; i := 0;
+  IF p.lineUsed = 0 THEN p.state := CompleteState; code := Done
+  ELSIF p.trailerCount >= p.maxTrailerFields THEN code := TooLarge
+  ELSIF ~ChunkToken(line, i, p.lineUsed) OR (i >= p.lineUsed) OR (line[i] # 58) THEN
+    code := Malformed
+  ELSIF Named(line, 0, i, LengthName) OR Named(line, 0, i, TransferName)
+      OR Named(line, 0, i, HostName) OR Named(line, 0, i, ConnectionName)
+      OR Named(line, 0, i, TrailerName) OR Named(line, 0, i, UpgradeName)
+      OR Named(line, 0, i, ExpectName) OR Named(line, 0, i, TEName) THEN
+    code := Malformed
+  ELSE
+    INC(i);
+    WHILE (i < p.lineUsed) & ChunkText(line[i]) DO INC(i) END;
+    IF i # p.lineUsed THEN code := Malformed ELSE INC(p.trailerCount) END
+  END;
+  RETURN code
+END ChunkTrailerCore;
+
+
+(** Publish a complete 101 head using a caller-provided canonical accept value.  LIMITS.md#switching-accept  *)
+PROCEDURE StartSwitchingCore(VAR w: Writer; VAR backing: ARRAY OF BYTE; accept: ARRAY OF BYTE): INTEGER;
+VAR rc, i: INTEGER; ok: BOOLEAN;
+BEGIN
+  rc := IO.Ok;
+  IF (w.state # Idle) & (w.state # SentState) THEN rc := BadState
+  ELSIF LEN(accept) # 28 THEN rc := InvalidRange
+  ELSE
+    ok := accept[27] = 61; i := 0;
+    WHILE ok & (i < 27) DO ok := B64(accept[i]) >= 0; INC(i) END;
+    IF ok THEN ok := B64(accept[26]) MOD 4 = 0 END;
+    IF ~ok THEN rc := Malformed
+    (* LIMITS.md#switching-accept *)
+    ELSIF LEN(backing) < 129 THEN rc := TooLarge
+    ELSE
+      w.capacity := LEN(backing); w.used := 0; w.offset := 0; w.state := Ending;
+    PackedCore(w, backing, 485454502F312E31H);
+    PackedCore(w, backing, 2031303120537769H);
+    PackedCore(w, backing, 746368696E672050H);
+    PackedCore(w, backing, 726F746F636F6C73H);
+    PackedCore(w, backing, 0D0A557067726164H);
+    PackedCore(w, backing, 653A20776562736FH);
+    PackedCore(w, backing, 636B65740D0A436FH);
+    PackedCore(w, backing, 6E6E656374696F6EH);
+    PackedCore(w, backing, 3A20557067726164H);
+    PackedCore(w, backing, 650D0A5365632D57H);
+    PackedCore(w, backing, 6562536F636B6574H);
+    PackedCore(w, backing, 2D4163636570743AH);
+    PackedCore(w, backing, 20H);
+    FOR i := 0 TO 27 DO PutByteCore(w, backing, accept[i]) END;
+    HeadCRLFCore(w, backing); HeadCRLFCore(w, backing)
+    END
+  END
+RETURN rc END StartSwitchingCore;
+
+
+(* Move at most one contiguous window. A full ring never advances w. *)
+(** Move pending output into the caller-provided buffered output. *)
+PROCEDURE DrainCore(VAR w: Writer; VAR backing: ARRAY OF BYTE; VAR output: B.Buffer; VAR storage: ARRAY OF BYTE;
+                 VAR n: INTEGER): INTEGER;
+VAR part: Bytes.Range; code: INTEGER;
+BEGIN
+  n := 0;
+  IF LEN(storage) # B.Pending(output) + B.Available(output) THEN code := InvalidRange
+  ELSIF (w.state = Idle) OR (w.state = Building) THEN code := BadState
+  ELSIF w.state = SentState THEN code := IO.End
+  ELSE
+    code := B.Writable(output, part);
+    IF code = IO.Ok THEN
+      code := PullCore(w, backing, storage, part.start, part.count, n);
+      IF code = IO.Ok THEN ASSERT(B.Commit(output, n)) END
+    END
+  END;
+  RETURN code
+END DrainCore;
+
+
+(* Unlisted codes have an empty reason phrase. The status line still
+   includes its final space. *)
+PROCEDURE ReasonPhraseCore(VAR w: Writer; VAR backing: ARRAY OF BYTE; status: INTEGER);
+BEGIN
+  IF status = 200 THEN (* OK *)
+    PackedCore(w, backing, 4F4BH)
+  ELSIF status = 201 THEN (* Created *)
+    PackedCore(w, backing, 43726561746564H)
+  ELSIF status = 202 THEN (* Accepted *)
+    PackedCore(w, backing, 4163636570746564H)
+  ELSIF status = 204 THEN (* No Content *)
+    PackedCore(w, backing, 4E6F20436F6E7465H); PackedCore(w, backing, 6E74H)
+  ELSIF status = 206 THEN (* Partial Content *)
+    PackedCore(w, backing, 5061727469616C20H); PackedCore(w, backing, 436F6E74656E74H)
+  ELSIF status = 301 THEN (* Moved Permanently *)
+    PackedCore(w, backing, 4D6F766564205065H); PackedCore(w, backing, 726D616E656E746CH);
+    PackedCore(w, backing, 79H)
+  ELSIF status = 302 THEN (* Found *)
+    PackedCore(w, backing, 466F756E64H)
+  ELSIF status = 303 THEN (* See Other *)
+    PackedCore(w, backing, 536565204F746865H); PackedCore(w, backing, 72H)
+  ELSIF status = 304 THEN (* Not Modified *)
+    PackedCore(w, backing, 4E6F74204D6F6469H); PackedCore(w, backing, 66696564H)
+  ELSIF status = 307 THEN (* Temporary Redirect *)
+    PackedCore(w, backing, 54656D706F726172H); PackedCore(w, backing, 7920526564697265H);
+    PackedCore(w, backing, 6374H)
+  ELSIF status = 308 THEN (* Permanent Redirect *)
+    PackedCore(w, backing, 5065726D616E656EH); PackedCore(w, backing, 7420526564697265H);
+    PackedCore(w, backing, 6374H)
+  ELSIF status = 400 THEN (* Bad Request *)
+    PackedCore(w, backing, 4261642052657175H); PackedCore(w, backing, 657374H)
+  ELSIF status = 401 THEN (* Unauthorized *)
+    PackedCore(w, backing, 556E617574686F72H); PackedCore(w, backing, 697A6564H)
+  ELSIF status = 403 THEN (* Forbidden *)
+    PackedCore(w, backing, 466F726269646465H); PackedCore(w, backing, 6EH)
+  ELSIF status = 404 THEN (* Not Found *)
+    PackedCore(w, backing, 4E6F7420466F756EH); PackedCore(w, backing, 64H)
+  ELSIF status = 405 THEN (* Method Not Allowed *)
+    PackedCore(w, backing, 4D6574686F64204EH); PackedCore(w, backing, 6F7420416C6C6F77H);
+    PackedCore(w, backing, 6564H)
+  ELSIF status = 408 THEN (* Request Timeout *)
+    PackedCore(w, backing, 5265717565737420H); PackedCore(w, backing, 54696D656F7574H)
+  ELSIF status = 409 THEN (* Conflict *)
+    PackedCore(w, backing, 436F6E666C696374H)
+  ELSIF status = 410 THEN (* Gone *)
+    PackedCore(w, backing, 476F6E65H)
+  ELSIF status = 411 THEN (* Length Required *)
+    PackedCore(w, backing, 4C656E6774682052H); PackedCore(w, backing, 65717569726564H)
+  ELSIF status = 413 THEN (* Content Too Large *)
+    PackedCore(w, backing, 436F6E74656E7420H); PackedCore(w, backing, 546F6F204C617267H);
+    PackedCore(w, backing, 65H)
+  ELSIF status = 414 THEN (* URI Too Long *)
+    PackedCore(w, backing, 55524920546F6F20H); PackedCore(w, backing, 4C6F6E67H)
+  ELSIF status = 415 THEN (* Unsupported Media Type *)
+    PackedCore(w, backing, 556E737570706F72H); PackedCore(w, backing, 746564204D656469H);
+    PackedCore(w, backing, 612054797065H)
+  ELSIF status = 417 THEN (* Expectation Failed *)
+    PackedCore(w, backing, 4578706563746174H); PackedCore(w, backing, 696F6E204661696CH);
+    PackedCore(w, backing, 6564H)
+  ELSIF status = 422 THEN (* Unprocessable Content *)
+    PackedCore(w, backing, 556E70726F636573H); PackedCore(w, backing, 7361626C6520436FH);
+    PackedCore(w, backing, 6E74656E74H)
+  ELSIF status = 429 THEN (* Too Many Requests *)
+    PackedCore(w, backing, 546F6F204D616E79H); PackedCore(w, backing, 2052657175657374H);
+    PackedCore(w, backing, 73H)
+  ELSIF status = 431 THEN (* Request Header Fields Too Large *)
+    PackedCore(w, backing, 5265717565737420H); PackedCore(w, backing, 4865616465722046H);
+    PackedCore(w, backing, 69656C647320546FH); PackedCore(w, backing, 6F204C61726765H)
+  ELSIF status = 500 THEN (* Internal Server Error *)
+    PackedCore(w, backing, 496E7465726E616CH); PackedCore(w, backing, 2053657276657220H);
+    PackedCore(w, backing, 4572726F72H)
+  ELSIF status = 501 THEN (* Not Implemented *)
+    PackedCore(w, backing, 4E6F7420496D706CH); PackedCore(w, backing, 656D656E746564H)
+  ELSIF status = 502 THEN (* Bad Gateway *)
+    PackedCore(w, backing, 4261642047617465H); PackedCore(w, backing, 776179H)
+  ELSIF status = 503 THEN (* Service Unavailable *)
+    PackedCore(w, backing, 5365727669636520H); PackedCore(w, backing, 556E617661696C61H);
+    PackedCore(w, backing, 626C65H)
+  ELSIF status = 504 THEN (* Gateway Timeout *)
+    PackedCore(w, backing, 4761746577617920H); PackedCore(w, backing, 54696D656F7574H)
+  ELSIF status = 505 THEN (* HTTP Version Not Supported *)
+    PackedCore(w, backing, 4854545020566572H); PackedCore(w, backing, 73696F6E204E6F74H);
+    PackedCore(w, backing, 20537570706F7274H); PackedCore(w, backing, 6564H)
+  END
+END ReasonPhraseCore;
+
+
+(* Recognize headers controlled by the response writer. *)
+PROCEDURE ReservedHeader(name: ARRAY OF BYTE; size: INTEGER): BOOLEAN;
+BEGIN
+  RETURN Named(name, 0, size, LengthName) OR Named(name, 0, size, TransferName)
+      OR Named(name, 0, size, ConnectionName) OR Named(name, 0, size, TrailerName)
+      OR Named(name, 0, size, UpgradeName) OR Named(name, 0, size, TEName)
+      OR Named(name, 0, size, KeepAliveName) OR Named(name, 0, size, ProxyConnectionName)
+END ReservedHeader;
+
+
+(** Finish the response header block. *)
+PROCEDURE EndHeadersCore(VAR w: Writer; VAR backing: ARRAY OF BYTE): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  IF w.state # Building THEN code := BadState
+  ELSE
+    IF (w.mode = FixedMode) OR (w.mode = HeadMode) THEN
+      (* Content-Length: *)
+      PackedCore(w, backing, 436F6E74656E742DH); PackedCore(w, backing, 4C656E6774683A20H);
+      PutNumberCore(w, backing, w.remaining, 10); HeadCRLFCore(w, backing)
+    ELSIF w.mode = ChunkMode THEN
+      (* Transfer-Encoding: chunked *)
+      PackedCore(w, backing, 5472616E73666572H); PackedCore(w, backing, 2D456E636F64696EH);
+      PackedCore(w, backing, 673A206368756E6BH); PackedCore(w, backing, 6564H); HeadCRLFCore(w, backing)
+    END;
+    IF w.close THEN
+      (* Connection: close *)
+      PackedCore(w, backing, 436F6E6E65637469H); PackedCore(w, backing, 6F6E3A20636C6F73H); PackedCore(w, backing, 65H);
+      HeadCRLFCore(w, backing)
+    END;
+    HeadCRLFCore(w, backing); w.state := Streaming; code := IO.Ok
+  END;
+  RETURN code
+END EndHeadersCore;
+
+
+
+
+(* Fit the chunk framing within caller-owned storage. *)
+(** Write response body bytes, respecting framing and backpressure.  *)
+PROCEDURE WriteCore(VAR w: Writer; VAR backing: ARRAY OF BYTE; src: ARRAY OF BYTE; start, count: INTEGER;
+                 VAR n: INTEGER): INTEGER;
+VAR code, size, i: INTEGER;
+BEGIN
+  n := 0;
+  IF w.state # Streaming THEN code := BadState
+  ELSIF ~Bytes.ValidRange(LEN(src), start, count) THEN code := InvalidRange
+  ELSIF count = 0 THEN code := IO.Ok
+  ELSIF PendingCore(w) # 0 THEN code := IO.WouldBlock
+  ELSIF (w.mode = HeadMode) OR (w.mode = EmptyMode)
+      OR ((w.mode = FixedMode) & (count > w.remaining)) THEN code := LengthMismatch
+  ELSE
+    size := LEN(backing);
+    IF w.mode = ChunkMode THEN
+      IF size > 4 THEN DEC(size, 4) ELSE size := 0 END;
+      IF count < size THEN size := count END;
+      WHILE (size > 0) & (size > LEN(backing) - 4 - Digits(size, 16)) DO DEC(size) END
+    END;
+    IF count < size THEN size := count END;
+    IF size = 0 THEN code := TooLarge
+    ELSE
+    w.used := 0; w.offset := 0;
+    IF w.mode = ChunkMode THEN
+      PutNumberCore(w, backing, size, 16); PutByteCore(w, backing, 13); PutByteCore(w, backing, 10)
+    END;
+    FOR i := 0 TO size - 1 DO backing[w.used + i] := src[start + i] END;
+    INC(w.used, size);
+    IF w.mode = ChunkMode THEN PutByteCore(w, backing, 13); PutByteCore(w, backing, 10)
+    ELSE DEC(w.remaining, size)
+    END;
+    n := size; code := IO.Ok
+    END
+  END;
+  RETURN code
+END WriteCore;
+
+
+(* Validate a request line and retain its method and target ranges. *)
+PROCEDURE RequestLineCore(VAR p: Parser; VAR head: ARRAY OF BYTE; stop: INTEGER): INTEGER;
+VAR i, target, status: INTEGER; valid: BOOLEAN;
+BEGIN
+  i := 0; status := Malformed;
+  WHILE (i < stop) & Token(head[i]) DO INC(i) END;
+  IF (i > 0) & (i < stop) & (head[i] = 32) THEN
+    p.method.start := 0; p.method.count := i;
+    INC(i); target := i;
+    WHILE (i < stop) & (head[i] # 32) DO INC(i) END;
+    valid := Origin(head, target, i)
+             OR ((i = target + 1) & (head[target] = 42)
+                 & Named(head, 0, p.method.count, OptionsName));
+    IF Named(head, 0, p.method.count, ConnectName) THEN status := Unsupported
+    ELSIF valid & (i < stop) THEN
+      p.target.start := target; p.target.count := i - target; INC(i);
+      IF Named(head, i, stop - i, VersionName) THEN
+        IF p.upgradeMode & ~((p.method.count = 3) & (head[0] = 71) & (head[1] = 69) & (head[2] = 84)) THEN status := Unsupported
+        ELSE status := NeedMore END
+      ELSIF (stop - i = 8) & (head[i] = 72) & (head[i + 1] = 84)
+            & (head[i + 2] = 84) & (head[i + 3] = 80) & (head[i + 4] = 47)
+            & HeadDigit(head[i + 5]) & (head[i + 6] = 46) & HeadDigit(head[i + 7]) THEN
+        status := Unsupported
+      END
+    END
+  END;
+  RETURN status
+END RequestLineCore;
+
+
+(* Validate an HTTP host authority and optional port. LIMITS.md#host-syntax *)
+PROCEDURE HostAuthority(data: ARRAY OF BYTE; first, stop: INTEGER): BOOLEAN;
+VAR i, port: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := first;
+  IF (i < stop) & (data[i] = 91) THEN
+    INC(i);
+    WHILE (i < stop) & (data[i] # 93) DO INC(i) END;
+    ok := (i < stop) & HostSix(data, first + 1, i); INC(i)
+  ELSE
+    WHILE (i < stop) & (data[i] # 58) DO INC(i) END;
+    ok := HostLabels(data, first, i)
+  END;
+  IF ok & (i < stop) THEN
+    ok := (data[i] = 58) & (i + 1 < stop); INC(i); port := 0;
+    WHILE ok & (i < stop) DO
+      port := port * 10 + data[i] - 48;
+      ok := HeadDigit(data[i]) & (port <= 65535); INC(i)
+    END
+  END;
+  RETURN ok
+END HostAuthority;
+
+
+(* Parse the next hexadecimal chunk size within the body budget. LIMITS.md#chunk-size-radix *)
+PROCEDURE ChunkSizeCore(VAR p: Parser; VAR line: ARRAY OF BYTE): INTEGER;
+VAR code, i, d, n, room: INTEGER;
+BEGIN
+  code := NeedMore; i := 0; n := 0; room := p.limit - p.total;
+  WHILE (code = NeedMore) & (i < p.lineUsed) & (ChunkDigit(line[i]) >= 0) DO
+    d := ChunkDigit(line[i]);
+    (* Check the cumulative decoded limit before multiplying. *)
+    IF (n > room DIV 16) OR ((n = room DIV 16) & (d > room MOD 16)) THEN
+      code := TooLarge
+    ELSE n := 16 * n + d; INC(i)
+    END
+  END;
+  IF code = NeedMore THEN
+    IF (i = 0) OR ~ChunkExtensions(line, i, p.lineUsed) THEN code := Malformed
+    ELSIF n = 0 THEN p.state := TrailerState
+    ELSE p.remaining := n; p.state := DataState
+    END
+  END;
+  RETURN code
+END ChunkSizeCore;
+
+
+(* Start has checked the mode, status, length and previous response.
+   Reserving mandatory fields here makes EndHeaders infallible while
+   Building, even after a rejected attempt to append a custom field. *)
+PROCEDURE BeginHeadCore(VAR w: Writer; VAR backing: ARRAY OF BYTE; mode, status, length: INTEGER; close: BOOLEAN): INTEGER;
+BEGIN
+  w.capacity := LEN(backing); w.state := Building; w.mode := mode; w.remaining := length; w.close := close;
+  w.offset := 0; w.used := 0; w.reserved := 2; (* LIMITS.md#header-terminator *)
+  IF (mode = FixedMode) OR (mode = HeadMode) THEN
+    INC(w.reserved, LengthBytes + Digits(length, 10))
+  ELSIF mode = ChunkMode THEN
+    INC(w.reserved, ChunkedBytes)
+  END;
+  IF close THEN INC(w.reserved, CloseBytes) END;
+
+  PackedCore(w, backing, 485454502F312E31H); (* HTTP/1.1 *)
+  PutByteCore(w, backing, 32); PutNumberCore(w, backing, status, 10); PutByteCore(w, backing, 32);
+  ReasonPhraseCore(w, backing, status); HeadCRLFCore(w, backing);
+  RETURN IO.Ok
+END BeginHeadCore;
+
+
+(** Append a checked response header. LIMITS.md#header-terminator *)
+PROCEDURE AddHeaderCore(VAR w: Writer; VAR backing: ARRAY OF BYTE; name: ARRAY OF BYTE; nameCount: INTEGER;
+                     value: ARRAY OF BYTE; start, count: INTEGER): INTEGER;
+VAR i, ch, code: INTEGER; ok: BOOLEAN;
+BEGIN
+  IF w.state # Building THEN code := BadState
+  ELSIF (nameCount < 0) OR (nameCount > LEN(name))
+        OR ~Bytes.ValidRange(LEN(value), start, count) THEN code := InvalidRange
+  ELSIF nameCount = 0 THEN code := Malformed
+  ELSIF (nameCount > LEN(backing) - w.used - w.reserved - 4) OR (* LIMITS.md#header-terminator *)
+        (count > LEN(backing) - w.used - w.reserved - 4 - nameCount) THEN code := TooLarge (* LIMITS.md#header-terminator *)
+  ELSE
+    i := 0; ok := ~ReservedHeader(name, nameCount);
+    WHILE ok & (i < nameCount) DO ok := Token(name[i]); INC(i) END;
+    i := start;
+    WHILE ok & (i < start + count) DO
+      ch := value[i]; ok := (ch = 9) OR ((ch >= 32) & (ch # 127)); INC(i)
+    END;
+    IF ~ok THEN code := Malformed
+    ELSE
+      FOR i := 0 TO nameCount - 1 DO PutByteCore(w, backing, name[i]) END;
+      PutByteCore(w, backing, 58); PutByteCore(w, backing, 32);
+      FOR i := start TO start + count - 1 DO PutByteCore(w, backing, value[i]) END;
+      HeadCRLFCore(w, backing); code := IO.Ok
+    END
+  END;
+  RETURN code
+END AddHeaderCore;
+
+
+(* Validate one header field and retain its byte ranges. *)
+PROCEDURE HeadFieldCore(VAR p: Parser; VAR head: ARRAY OF BYTE; VAR fields: ARRAY OF Field; start, stop: INTEGER): INTEGER;
+VAR i, count, first, status: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := start; status := Malformed;
+  WHILE (i < stop) & Token(head[i]) DO INC(i) END;
+  count := i - start;
+  IF (count > 0) & (i < stop) & (head[i] = 58) THEN
+    INC(i);
+    WHILE (i < stop) & White(head[i]) DO INC(i) END;
+    first := i;
+    WHILE (stop > first) & White(head[stop - 1]) DO DEC(stop) END;
+    ok := TRUE;
+    WHILE ok & (i < stop) DO
+      ok := ((head[i] >= 32) & (head[i] # 127)) OR (head[i] = 9); INC(i)
+    END;
+    IF ok THEN
+      status := NeedMore;
+      IF p.upgradeMode & (Named(head, start, count, LengthName) OR Named(head, start, count, TransferName) OR
+         Named(head, start, count, ExpectName) OR Named(head, start, count, TrailerName)) THEN status := Unsupported
+      ELSIF Named(head, start, count, HostName) THEN
+        IF p.host OR ~HostAuthority(head, first, stop) THEN status := Malformed
+        ELSE p.host := TRUE END
+      ELSIF Named(head, start, count, LengthName) THEN
+        status := HeadLengthCore(p, head, first, stop)
+      ELSIF Named(head, start, count, TransferName) THEN
+        IF p.chunked OR p.hasLength OR (first = stop) THEN status := Malformed
+        ELSIF Named(head, first, stop - first, ChunkedName) THEN p.chunked := TRUE
+        ELSE status := Unsupported END
+      ELSIF Named(head, start, count, UpgradeName) THEN
+        IF ~p.upgradeMode THEN status := Unsupported
+        ELSIF p.upgradeSeen OR ~WebSocketValue(head, first, stop-first) THEN status := Malformed
+        ELSE p.upgradeSeen := TRUE END
+      ELSIF Named(head, start, count, ConnectionName) THEN
+        IF ~ConnectionListCore(p, head, first, stop) THEN status := Malformed END
+      END
+    END;
+    IF status = NeedMore THEN
+      i := p.fieldCount;
+      fields[i].name.start := start; fields[i].name.count := count;
+      fields[i].value.start := first; fields[i].value.count := stop - first;
+      INC(p.fieldCount)
+    END
+  END;
+  RETURN status
+END HeadFieldCore;
+
+
+(* The chunk-line buffer and trailer-byte bound are caller supplied. *)
+PROCEDURE ChunkLineByteCore(VAR p: Parser; VAR line: ARRAY OF BYTE; ch: INTEGER): INTEGER;
 VAR code: INTEGER;
 BEGIN
   code := NeedMore;
-  IF p.used = MaxHead THEN code := TooLarge
+  IF p.state = TrailerState THEN
+    IF p.trailerBytes = p.maxTrailerBytes THEN code := TooLarge ELSE INC(p.trailerBytes) END
+  END;
+  IF code = NeedMore THEN
+    IF p.sawCR THEN
+      p.sawCR := FALSE;
+      IF ch # 10 THEN code := Malformed
+      ELSIF p.state = SizeState THEN code := ChunkSizeCore(p, line)
+      ELSE code := ChunkTrailerCore(p, line)
+      END;
+      p.lineUsed := 0
+    ELSIF ch = 13 THEN p.sawCR := TRUE
+    ELSIF ~ChunkText(ch) THEN code := Malformed
+    ELSIF p.lineUsed = p.lineLength THEN code := TooLarge
+    ELSE line[p.lineUsed] := ch; INC(p.lineUsed)
+    END
+  END;
+  RETURN code
+END ChunkLineByteCore;
+
+
+(* Preflight and begin a response with the requested framing. *)
+PROCEDURE StartCore(VAR w: Writer; VAR backing: ARRAY OF BYTE; mode, status, length: INTEGER; close: BOOLEAN): INTEGER;
+VAR code, need: INTEGER; measure: Writer;
+BEGIN
+  IF (w.state # Idle) & (w.state # SentState) THEN code := BadState
+  ELSIF (status < 200) OR (status > 599) OR (length < 0) THEN code := InvalidRange
+  ELSIF (status = 205) OR ((mode = EmptyMode) # ((status = 204) OR (status = 304))) THEN
+    code := Unsupported
   ELSE
-    p.head[p.used] := ch; INC(p.used);
+    measure.used := 0; measure.counting := TRUE;
+    ReasonPhraseCore(measure, backing, status); need := 17 + measure.used;
+    IF (mode = FixedMode) OR (mode = HeadMode) THEN INC(need, LengthBytes + Digits(length, 10))
+    ELSIF mode = ChunkMode THEN INC(need, ChunkedBytes) END;
+    IF close THEN INC(need, CloseBytes) END;
+    IF LEN(backing) < need THEN code := TooLarge
+    ELSE code := BeginHeadCore(w, backing, mode, status, length, close) END
+  END;
+  RETURN code
+END StartCore;
+
+
+(* The caller selects line and field bounds. *)
+PROCEDURE HeadLineCore(VAR p: Parser; VAR head: ARRAY OF BYTE; VAR fields: ARRAY OF Field; start, count: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  IF count > p.maxLine THEN status := TooLarge
+  ELSIF start = 0 THEN status := RequestLineCore(p, head, count)
+  ELSIF count = 0 THEN
+    IF p.host & (~p.upgradeMode OR (p.upgradeSeen & p.upgradeConnection & ~p.close)) THEN
+      status := Headers; p.upgradeReady := p.upgradeMode
+    ELSE status := Malformed END
+  ELSIF p.fieldCount >= p.fieldLength THEN status := TooLarge
+  ELSE status := HeadFieldCore(p, head, fields, start, start + count)
+  END;
+  RETURN status
+END HeadLineCore;
+
+
+(* Advance chunk framing or expose the next body span. *)
+PROCEDURE ChunksCore(VAR p: Parser; VAR line: ARRAY OF BYTE; src: ARRAY OF BYTE; VAR pos: INTEGER;
+                 limit: INTEGER; VAR body: Bytes.Range): INTEGER;
+VAR code, n, ch: INTEGER;
+BEGIN
+  code := NeedMore;
+  WHILE (code = NeedMore) & (pos < limit) DO
+    IF p.state = DataState THEN
+      n := limit - pos;
+      IF n > p.remaining THEN n := p.remaining END;
+      body.start := pos; body.count := n;
+      INC(pos, n); INC(p.total, n); DEC(p.remaining, n);
+      IF p.remaining = 0 THEN p.state := CRState END;
+      code := Body
+    ELSE
+      ch := src[pos]; INC(pos);
+      IF p.state = CRState THEN
+        IF ch = 13 THEN p.state := LFState ELSE code := Malformed END
+      ELSIF p.state = LFState THEN
+        IF ch = 10 THEN p.state := SizeState ELSE code := Malformed END
+      ELSE code := ChunkLineByteCore(p, line, ch)
+      END
+    END
+  END;
+  RETURN code
+END ChunksCore;
+
+
+(** Start a fixed-length response.  *)
+PROCEDURE StartFixedCore(VAR w: Writer; VAR backing: ARRAY OF BYTE; status, length: INTEGER; close: BOOLEAN): INTEGER;
+BEGIN RETURN StartCore(w, backing, FixedMode, status, length, close) END StartFixedCore;
+
+
+(** Start a chunked response.  *)
+PROCEDURE StartChunkedCore(VAR w: Writer; VAR backing: ARRAY OF BYTE; status: INTEGER; close: BOOLEAN): INTEGER;
+BEGIN RETURN StartCore(w, backing, ChunkMode, status, 0, close) END StartChunkedCore;
+
+
+(** Start a response without a body.  *)
+PROCEDURE StartEmptyCore(VAR w: Writer; VAR backing: ARRAY OF BYTE; status: INTEGER; close: BOOLEAN): INTEGER;
+BEGIN RETURN StartCore(w, backing, EmptyMode, status, 0, close) END StartEmptyCore;
+
+
+(** Start a response to HEAD.  *)
+PROCEDURE StartHeadCore(VAR w: Writer; VAR backing: ARRAY OF BYTE; status, length: INTEGER; close: BOOLEAN): INTEGER;
+BEGIN RETURN StartCore(w, backing, HeadMode, status, length, close) END StartHeadCore;
+
+
+(* Header storage is caller supplied. *)
+PROCEDURE HeadByteCore(VAR p: Parser; VAR head: ARRAY OF BYTE; VAR fields: ARRAY OF Field; ch: INTEGER): INTEGER;
+VAR code: INTEGER;
+BEGIN
+  code := NeedMore;
+  IF p.used = p.headLength THEN code := TooLarge
+  ELSE
+    head[p.used] := ch; INC(p.used);
     IF p.sawCR THEN
       p.sawCR := FALSE;
       IF ch # 10 THEN code := Malformed
       ELSE
-        code := HeadLine(p, p.first, p.used - p.first - 2);
+        code := HeadLineCore(p, head, fields, p.first, p.used - p.first - 2);
         p.first := p.used;
         IF code = Headers THEN
           IF p.hasLength & (p.length > p.limit) THEN code := TooLarge
@@ -68,15 +1051,17 @@ BEGIN
       END
     ELSIF ch = 13 THEN p.sawCR := TRUE
     ELSIF (ch = 10) OR (ch = 0) THEN code := Malformed
-    ELSIF p.used - p.first > MaxLine THEN code := TooLarge
+    ELSIF p.used - p.first > p.maxLine THEN code := TooLarge
     END
   END;
   RETURN code
-END HeadByte;
+END HeadByteCore;
+
 
 (* One event per call. Body is borrowed from src until the caller reuses
    that span. Never inspect bytes beyond the current message boundary. *)
-PROCEDURE Feed*(VAR p: Parser; src: ARRAY OF BYTE; start, count: INTEGER;
+(** Consume a request span and report the next parsing event. *)
+PROCEDURE FeedCore(VAR p: Parser; VAR head: ARRAY OF BYTE; VAR fields: ARRAY OF Field; VAR line: ARRAY OF BYTE; src: ARRAY OF BYTE; start, count: INTEGER;
                 VAR consumed: INTEGER; VAR body: Bytes.Range): INTEGER;
 VAR code, pos, stop, n: INTEGER;
 BEGIN
@@ -88,7 +1073,7 @@ BEGIN
     IF p.state = CompleteState THEN code := Done
     ELSIF p.state = HeadState THEN
       WHILE (pos < stop) & (code = NeedMore) DO
-        code := HeadByte(p, src[pos]); INC(pos)
+        code := HeadByteCore(p, head, fields, src[pos]); INC(pos)
       END
     ELSIF p.state = FixedState THEN
       IF count > 0 THEN
@@ -99,27 +1084,230 @@ BEGIN
         IF p.remaining = 0 THEN p.state := CompleteState END;
         code := Body
       END
-    ELSE code := Chunks(p, src, pos, stop, body)
+    ELSE code := ChunksCore(p, line, src, pos, stop, body)
     END;
     consumed := pos - start;
-    IF (code = Malformed) OR (code = TooLarge) OR (code = Unsupported) THEN Reject(p, code) END
+    IF (code = Malformed) OR (code = TooLarge) OR (code = Unsupported) THEN RejectCore(p, code) END
   END;
   RETURN code
-END Feed;
+END FeedCore;
 
-(* A caller can finish dispatch even if the input ring is now empty. *)
-PROCEDURE Complete*(p: Parser): BOOLEAN;
-BEGIN RETURN p.state = CompleteState END Complete;
 
-PROCEDURE Finish*(VAR p: Parser): INTEGER;
-VAR code: INTEGER;
+(* Caller-owned storage is valid only while all three array lengths match the
+   lengths captured at reset. The caller keeps their contents intact. *)
+PROCEDURE Storage(p: Parser; head: ARRAY OF BYTE; fields: ARRAY OF Field; line: ARRAY OF BYTE): BOOLEAN;
+RETURN p.initialized & (LEN(head) = p.headLength) & (LEN(fields) = p.fieldLength) & (LEN(line) = p.lineLength)
+END Storage;
+
+(** Initialize a parser using caller-owned header, field and chunk-line arrays.
+    Limits are nonnegative; failed initialization preserves state. *)
+PROCEDURE Reset*(VAR p: Parser; VAR head: ARRAY OF BYTE; VAR fields: ARRAY OF Field;
+                     VAR line: ARRAY OF BYTE; maxLine, maxTrailerBytes, maxTrailerFields, maxBody: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
 BEGIN
-  IF p.state = ErrorState THEN code := p.error
-  ELSIF p.state = CompleteState THEN code := Done
-  ELSIF p.used = 0 THEN code := End
-  ELSE code := Truncated; Reject(p, code)
-  END;
-  RETURN code
-END Finish;
+  ok := (maxLine >= 0) & (maxTrailerBytes >= 0) & (maxTrailerFields >= 0) & (maxBody >= 0);
+  IF ok THEN
+    ok := ResetCore(p, maxBody);
+    p.headLength := LEN(head); p.fieldLength := LEN(fields); p.lineLength := LEN(line);
+    p.maxLine := maxLine; p.maxTrailerBytes := maxTrailerBytes; p.maxTrailerFields := maxTrailerFields;
+    p.initialized := TRUE
+  END
+RETURN ok END Reset;
+
+(** Initialize caller-owned storage for a strict WebSocket upgrade. *)
+PROCEDURE ResetUpgrade*(VAR p: Parser; VAR head: ARRAY OF BYTE; VAR fields: ARRAY OF Field;
+                            VAR line: ARRAY OF BYTE; maxLine, maxTrailerBytes, maxTrailerFields: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := Reset(p, head, fields, line, maxLine, maxTrailerBytes, maxTrailerFields, 0);
+  IF ok THEN p.upgradeMode := TRUE END
+RETURN ok END ResetUpgrade;
+
+(** Consume input using the same caller storage supplied at reset. A storage
+    length mismatch returns InvalidRange without changing parser or body. *)
+PROCEDURE Feed*(VAR p: Parser; VAR head: ARRAY OF BYTE; VAR fields: ARRAY OF Field;
+                    VAR line: ARRAY OF BYTE; src: ARRAY OF BYTE; start, count: INTEGER;
+                    VAR consumed: INTEGER; VAR body: Bytes.Range): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  consumed := 0;
+  IF ~Storage(p, head, fields, line) THEN rc := InvalidRange
+  ELSE rc := FeedCore(p, head, fields, line, src, start, count, consumed, body) END
+RETURN rc END Feed;
+
+(** Finish a caller-storage parser using its compact state. *)
+PROCEDURE Finish*(VAR p: Parser): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF ~p.initialized THEN rc := InvalidRange
+  ELSIF p.state = ErrorState THEN rc := p.error
+  ELSIF p.state = CompleteState THEN rc := Done
+  ELSIF p.used = 0 THEN rc := End
+  ELSE rc := Truncated; p.ready := FALSE; p.error := rc; p.state := ErrorState END
+RETURN rc END Finish;
+
+(** Report whether the caller-storage request is complete. *)
+PROCEDURE Complete*(p: Parser): BOOLEAN;
+RETURN p.initialized & (p.state = CompleteState) END Complete;
+(** Report whether the caller-storage upgrade is validated. *)
+PROCEDURE UpgradeReady*(p: Parser): BOOLEAN;
+RETURN p.initialized & p.upgradeReady END UpgradeReady;
+(** Read the retained method range; failure leaves part unchanged. *)
+PROCEDURE Method*(p: Parser; VAR part: Bytes.Range): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN ok := p.initialized & p.ready & Bytes.ValidRange(p.used, p.method.start, p.method.count);
+  IF ok THEN part := p.method END
+RETURN ok END Method;
+(** Read the retained target range; failure leaves part unchanged. *)
+PROCEDURE Target*(p: Parser; VAR part: Bytes.Range): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN ok := p.initialized & p.ready & Bytes.ValidRange(p.used, p.target.start, p.target.count);
+  IF ok THEN part := p.target END
+RETURN ok END Target;
+(** Return retained field count, or -1 before caller-storage initialization. *)
+PROCEDURE HeaderCount*(p: Parser): INTEGER;
+VAR n: INTEGER;
+BEGIN n := -1; IF p.initialized THEN n := 0; IF p.ready THEN n := p.fieldCount END END
+RETURN n END HeaderCount;
+(** Read one header's name and value ranges; failure leaves outputs unchanged. *)
+PROCEDURE HeaderAt*(p: Parser; fields: ARRAY OF Field;
+                        index: INTEGER; VAR name, value: Bytes.Range): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := p.initialized & (LEN(fields) = p.fieldLength) & p.ready & (index >= 0) & (index < p.fieldCount);
+  IF ok THEN
+    ok := Bytes.ValidRange(p.used, fields[index].name.start, fields[index].name.count) &
+          Bytes.ValidRange(p.used, fields[index].value.start, fields[index].value.count);
+    IF ok THEN name := fields[index].name; value := fields[index].value END
+  END
+RETURN ok END HeaderAt;
+(** Find a header by ASCII name and occurrence; failure leaves value unchanged. *)
+PROCEDURE Header*(p: Parser; head: ARRAY OF BYTE; fields: ARRAY OF Field;
+                      name: ARRAY OF BYTE; count, occurrence: INTEGER; VAR value: Bytes.Range): BOOLEAN;
+VAR i, j: INTEGER; part: Bytes.Range; found, ok: BOOLEAN;
+BEGIN
+  i := 0; found := FALSE;
+  ok := p.initialized & (LEN(head) = p.headLength) & (LEN(fields) = p.fieldLength) & Bytes.ValidRange(LEN(head), 0, p.used) & p.ready & (count > 0) & (count <= LEN(name)) & (occurrence >= 0);
+  WHILE ok & (i < p.fieldCount) & ~found DO
+    part := fields[i].name; ok := Bytes.ValidRange(p.used, part.start, part.count) &
+                                  Bytes.ValidRange(p.used, fields[i].value.start, fields[i].value.count);
+    IF ok & (part.count = count) THEN
+      j := 0; WHILE (j < part.count) & (Lower(head[part.start + j]) = Lower(name[j])) DO INC(j) END;
+      IF j = part.count THEN
+        IF occurrence = 0 THEN value := fields[i].value; found := TRUE ELSE DEC(occurrence) END
+      END
+    END;
+    INC(i)
+  END
+RETURN found END Header;
+(** Copy a retained range into caller storage. *)
+PROCEDURE Copy*(p: Parser; head: ARRAY OF BYTE;
+                    part: Bytes.Range; VAR dst: ARRAY OF BYTE; start: INTEGER): BOOLEAN;
+RETURN p.initialized & (LEN(head) = p.headLength) & Bytes.ValidRange(LEN(head), 0, p.used) & p.ready & Bytes.ValidRange(p.used, part.start, part.count) & Bytes.Copy(head, part.start, part.count, dst, start) END Copy;
+(** Return declared content length, or -1 if absent. *)
+PROCEDURE ContentLength*(p: Parser): INTEGER;
+VAR n: INTEGER;
+BEGIN n := -1; IF p.initialized & p.ready & p.hasLength THEN n := p.length END
+RETURN n END ContentLength;
+(** Report chunked transfer coding. *)
+PROCEDURE Chunked*(p: Parser): BOOLEAN;
+RETURN p.initialized & p.ready & p.chunked END Chunked;
+(** Report persistent connection eligibility. *)
+PROCEDURE KeepAlive*(p: Parser): BOOLEAN;
+RETURN p.initialized & p.ready & ~p.close END KeepAlive;
+
+(** Return the number of response bytes awaiting output. *)
+PROCEDURE Pending*(w: Writer): INTEGER;
+BEGIN RETURN PendingCore(w) END Pending;
+
+(** Report whether the complete response has been sent. *)
+PROCEDURE Sent*(w: Writer): BOOLEAN;
+BEGIN RETURN SentCore(w) END Sent;
+
+(** Copy pending response bytes to the destination; advance by n and retry until drained. *)
+PROCEDURE Pull*(VAR w: Writer; VAR backing: ARRAY OF BYTE; VAR dst: ARRAY OF BYTE; start, count: INTEGER;
+                VAR n: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF LEN(backing) # w.capacity THEN n := 0; rc := InvalidRange ELSE rc := PullCore(w, backing, dst, start, count, n) END
+RETURN rc END Pull;
+
+(** Finish response framing; retry after draining on WouldBlock. *)
+PROCEDURE EndResponse*(VAR w: Writer; VAR backing: ARRAY OF BYTE): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF LEN(backing) # w.capacity THEN rc := InvalidRange ELSE rc := EndResponseCore(w, backing) END
+RETURN rc END EndResponse;
+
+(** Start a complete 101 response after validating the accept value. *)
+PROCEDURE StartSwitching*(VAR w: Writer; VAR backing: ARRAY OF BYTE; accept: ARRAY OF BYTE): INTEGER;
+VAR tmp: Writer; rc: INTEGER;
+BEGIN
+  tmp := w;
+  rc := StartSwitchingCore(tmp, backing, accept); IF rc = IO.Ok THEN w := tmp END
+RETURN rc END StartSwitching;
+
+(** Move pending bytes into the buffered output; retry when it has space. *)
+PROCEDURE Drain*(VAR w: Writer; VAR backing: ARRAY OF BYTE; VAR output: B.Buffer; VAR storage: ARRAY OF BYTE;
+                 VAR n: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF LEN(backing) # w.capacity THEN n := 0; rc := InvalidRange ELSE rc := DrainCore(w, backing, output, storage, n) END
+RETURN rc END Drain;
+
+(** Finish the response head before writing a body. *)
+PROCEDURE EndHeaders*(VAR w: Writer; VAR backing: ARRAY OF BYTE): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF LEN(backing) # w.capacity THEN rc := InvalidRange ELSE rc := EndHeadersCore(w, backing) END
+RETURN rc END EndHeaders;
+
+(** Accept a body prefix into backing; advance by n and drain before retrying. *)
+PROCEDURE Write*(VAR w: Writer; VAR backing: ARRAY OF BYTE; src: ARRAY OF BYTE; start, count: INTEGER;
+                 VAR n: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF LEN(backing) # w.capacity THEN n := 0; rc := InvalidRange ELSE rc := WriteCore(w, backing, src, start, count, n) END
+RETURN rc END Write;
+
+(** Append a validated response field if it fits; failure leaves the writer unchanged. *)
+PROCEDURE AddHeader*(VAR w: Writer; VAR backing: ARRAY OF BYTE; name: ARRAY OF BYTE; nameCount: INTEGER;
+                     value: ARRAY OF BYTE; start, count: INTEGER): INTEGER;
+VAR rc: INTEGER;
+BEGIN
+  IF LEN(backing) # w.capacity THEN rc := InvalidRange ELSE rc := AddHeaderCore(w, backing, name, nameCount, value, start, count) END
+RETURN rc END AddHeader;
+
+(** Start a response with a fixed body length. *)
+PROCEDURE StartFixed*(VAR w: Writer; VAR backing: ARRAY OF BYTE; status, length: INTEGER; close: BOOLEAN): INTEGER;
+VAR tmp: Writer; rc: INTEGER;
+BEGIN
+  tmp := w;
+  rc := StartFixedCore(tmp, backing, status, length, close); IF rc = IO.Ok THEN w := tmp END
+RETURN rc END StartFixed;
+
+(** Start a response using chunked body framing. *)
+PROCEDURE StartChunked*(VAR w: Writer; VAR backing: ARRAY OF BYTE; status: INTEGER; close: BOOLEAN): INTEGER;
+VAR tmp: Writer; rc: INTEGER;
+BEGIN
+  tmp := w;
+  rc := StartChunkedCore(tmp, backing, status, close); IF rc = IO.Ok THEN w := tmp END
+RETURN rc END StartChunked;
+
+(** Start a response that has no body. *)
+PROCEDURE StartEmpty*(VAR w: Writer; VAR backing: ARRAY OF BYTE; status: INTEGER; close: BOOLEAN): INTEGER;
+VAR tmp: Writer; rc: INTEGER;
+BEGIN
+  tmp := w;
+  rc := StartEmptyCore(tmp, backing, status, close); IF rc = IO.Ok THEN w := tmp END
+RETURN rc END StartEmpty;
+
+(** Start a HEAD response with the given representation length. *)
+PROCEDURE StartHead*(VAR w: Writer; VAR backing: ARRAY OF BYTE; status, length: INTEGER; close: BOOLEAN): INTEGER;
+VAR tmp: Writer; rc: INTEGER;
+BEGIN
+  tmp := w;
+  rc := StartHeadCore(tmp, backing, status, length, close); IF rc = IO.Ok THEN w := tmp END
+RETURN rc END StartHead;
 
 END HTTP.

@@ -1,14 +1,16 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
 IMPORT HTTP, IO, B := IO.Buffered, Bytes;
 TYPE Input = ARRAY 256 OF BYTE;
 
 PROCEDURE Pump(wire: Input; size: INTEGER; VAR ring: ARRAY OF BYTE);
-VAR p: HTTP.Parser; b: B.Buffer; window, body, part: Bytes.Range;
+VAR p: HTTP.Parser; head: ARRAY 256 OF BYTE; fields: ARRAY 16 OF HTTP.Field; line: ARRAY 256 OF BYTE; b: B.Buffer; window, body, part: Bytes.Range;
     sent, n, code, heads, messages, i, decoded, turns: INTEGER;
     dst: ARRAY 12 OF BYTE; name: ARRAY 4 OF BYTE;
 BEGIN
   name[0] := 72; name[1] := 79; name[2] := 83; name[3] := 84;
-  B.Init(b, ring); ASSERT(HTTP.Reset(p, 5));
+  B.Init(b, ring); ASSERT(HTTP.Reset(p, head, fields, line, 256, 256, 16, 5));
   WHILE messages < 2 DO
     INC(turns); ASSERT(turns < 512);
     IF (sent < size) & (B.Available(b) > 0) THEN
@@ -16,23 +18,23 @@ BEGIN
       INC(sent, n)
     END;
     IF B.Readable(b, window) = IO.WouldBlock THEN window.start := 0; window.count := 0 END;
-    code := HTTP.Feed(p, ring, window.start, window.count, n, body);
+    code := HTTP.Feed(p, head, fields, line, ring, window.start, window.count, n, body);
     IF code = HTTP.Headers THEN
       INC(heads); ASSERT(HTTP.KeepAlive(p) = (heads = 1));
       ASSERT(HTTP.Chunked(p) = (heads = 1));
-      ASSERT(HTTP.Header(p, name, 4, 0, part)); ASSERT(HTTP.Copy(p, part, dst, 0));
+      ASSERT(HTTP.Header(p, head, fields, name, 4, 0, part)); ASSERT(HTTP.Copy(p, head, part, dst, 0));
       IF heads = 1 THEN ASSERT((part.count = 10) & (dst[0] = 91))
       ELSE ASSERT((part.count = 9) & (dst[0] = 108)) END;
-      ASSERT(~HTTP.Header(p, name, 5, 0, part))
+      ASSERT(~HTTP.Header(p, head, fields, name, 5, 0, part))
     ELSIF code = HTTP.Body THEN
       FOR i := body.start TO body.start + body.count - 1 DO
         ASSERT(ring[i] = 65 + decoded); INC(decoded)
       END
     ELSIF code = HTTP.Done THEN
       INC(messages);
-      ASSERT(HTTP.Target(p, part)); ASSERT(HTTP.Copy(p, part, dst, 0));
+      ASSERT(HTTP.Target(p, part)); ASSERT(HTTP.Copy(p, head, part, dst, 0));
       ASSERT((part.count = 2) & (dst[0] = 47) & (dst[1] = 48 + messages));
-      IF messages = 1 THEN ASSERT(decoded = 5); ASSERT(HTTP.Reset(p, 0)) END
+      IF messages = 1 THEN ASSERT(decoded = 5); ASSERT(HTTP.Reset(p, head, fields, line, 256, 256, 16, 0)) END
     ELSE ASSERT((code = HTTP.NeedMore) & (n > 0))
     END;
     ASSERT(B.Consume(b, n))

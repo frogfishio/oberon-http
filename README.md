@@ -2,170 +2,122 @@
 
 An incremental HTTP/1.1 request parser and response writer for Oberon-07z origin servers.
 The HTTP module runs without a heap, socket, timer or global connection
-state. HTTP.Text adds optional STRING header helpers. Routing, TLS, upgrades, tunnels and scheduling are outside this first release.
+state. HTTP.Text adds optional STRING header helpers. Routing, TLS, tunnels, handshake computation and scheduling are outside this release.
 
-## Consumer example
+## Getting started
 
-This package uses approved first-party MIT and exact `@oberon/stdlib =1.0.0`.
-For a package available on the public registry, create `gritpack.toml` in an
-empty directory:
+Install Oberon and create a client:
 
-```toml
-[package]
-name = "@oberon/http-demo"
-version = "0.1.0"
-dialect = "oberon/07z"
-encoding = "source/utf8"
-files = ["src/**"]
-
-[dependencies]
-"@oberon/stdlib" = "=1.0.0"
+```sh
+curl -fsSL https://get.gritpack.org/install/gritpack | sh
+export PATH="$HOME/.frogfish/gritpack/bin:$PATH"
+gritpack install oberon
+oberon new demo
+cd demo
+gritpack add @oberon/http '=0.1.0'
+gritpack add @oberon/stdlib '=1.0.0'
 ```
 
-The client pins stdlib directly for `Bytes` and `IO`. Run
-`gritpack add @oberon/http '=0.1.0'` and `gritpack verify`. Save this as
-`src/Main.ob`:
+Put this in `src/main.ob`:
 
 ```oberon
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE Main;
-IMPORT H := HTTP, Bytes, IO;
+IMPORT H := HTTP, Bytes, IO, C := IO.Console;
 
 PROCEDURE main(): INTEGER;
 VAR parser: H.Parser; writer: H.Writer; body, target: Bytes.Range;
+    head, line: ARRAY 256 OF BYTE; fields: ARRAY 8 OF H.Field; backing: ARRAY 256 OF BYTE;
     request: ARRAY 33 OF BYTE; expected: ARRAY 38 OF BYTE;
+    requestText: ARRAY 34 OF CHAR; expectedText: ARRAY 39 OF CHAR;
     path: ARRAY 7 OF BYTE; output: ARRAY 38 OF BYTE;
     i, used, event, n, pos: INTEGER;
 BEGIN
-  request[0] := 71;
-  request[1] := 69;
-  request[2] := 84;
-  request[3] := 32;
-  request[4] := 47;
-  request[5] := 104;
-  request[6] := 101;
-  request[7] := 97;
-  request[8] := 108;
-  request[9] := 116;
-  request[10] := 104;
-  request[11] := 32;
-  request[12] := 72;
-  request[13] := 84;
-  request[14] := 84;
-  request[15] := 80;
-  request[16] := 47;
-  request[17] := 49;
-  request[18] := 46;
-  request[19] := 49;
-  request[20] := 13;
-  request[21] := 10;
-  request[22] := 72;
-  request[23] := 111;
-  request[24] := 115;
-  request[25] := 116;
-  request[26] := 58;
-  request[27] := 32;
-  request[28] := 97;
-  request[29] := 13;
-  request[30] := 10;
-  request[31] := 13;
-  request[32] := 10;
-  expected[0] := 72;
-  expected[1] := 84;
-  expected[2] := 84;
-  expected[3] := 80;
-  expected[4] := 47;
-  expected[5] := 49;
-  expected[6] := 46;
-  expected[7] := 49;
-  expected[8] := 32;
-  expected[9] := 50;
-  expected[10] := 48;
-  expected[11] := 48;
-  expected[12] := 32;
-  expected[13] := 79;
-  expected[14] := 75;
-  expected[15] := 13;
-  expected[16] := 10;
-  expected[17] := 67;
-  expected[18] := 111;
-  expected[19] := 110;
-  expected[20] := 116;
-  expected[21] := 101;
-  expected[22] := 110;
-  expected[23] := 116;
-  expected[24] := 45;
-  expected[25] := 76;
-  expected[26] := 101;
-  expected[27] := 110;
-  expected[28] := 103;
-  expected[29] := 116;
-  expected[30] := 104;
-  expected[31] := 58;
-  expected[32] := 32;
-  expected[33] := 48;
-  expected[34] := 13;
-  expected[35] := 10;
-  expected[36] := 13;
-  expected[37] := 10;
-  ASSERT(H.Reset(parser, 0));
+  requestText := "GET /health HTTP/1.1\r\nHost: a\r\n\r\n";
+  expectedText := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+  FOR i := 0 TO LEN(request)-1 DO request[i] := ORD(requestText[i]) END;
+  FOR i := 0 TO LEN(expected)-1 DO expected[i] := ORD(expectedText[i]) END;
+  ASSERT(H.Reset(parser, head, fields, line, 128, 256, 8, 0));
   FOR i := 0 TO LEN(request)-1 DO
-    event := H.Feed(parser, request, i, 1, used, body);
+    event := H.Feed(parser, head, fields, line, request, i, 1, used, body);
     ASSERT((used = 1) & ((event = H.NeedMore) OR (event = H.Headers)))
   END;
   ASSERT(H.Complete(parser)); ASSERT(H.Target(parser, target));
   FOR i := 0 TO LEN(request)-1 DO request[i] := 0 END;
-  ASSERT(H.Copy(parser, target, path, 0));
-  ASSERT((path[0] = 47) & (path[1] = 104) & (path[6] = 104));
+  ASSERT(H.Copy(parser, head, target, path, 0));
+  FOR i := 0 TO LEN(path)-1 DO ASSERT(path[i] = ORD(requestText[4+i])) END;
 
-  ASSERT(H.StartFixed(writer, 200, 0, FALSE) = IO.Ok);
-  ASSERT(H.EndHeaders(writer) = IO.Ok); pos := 0;
+  ASSERT(H.StartFixed(writer, backing, 200, 0, FALSE) = IO.Ok);
+  ASSERT(H.EndHeaders(writer, backing) = IO.Ok); pos := 0;
   WHILE H.Pending(writer) > 0 DO
-    ASSERT(H.Pull(writer, output, pos, 1, n) = IO.Ok);
+    ASSERT(H.Pull(writer, backing, output, pos, 1, n) = IO.Ok);
     ASSERT(n = 1); INC(pos, n)
   END;
-  ASSERT(H.EndResponse(writer) = IO.Ok); ASSERT(H.Sent(writer));
+  ASSERT(H.EndResponse(writer, backing) = IO.Ok); ASSERT(H.Sent(writer));
   ASSERT(pos = LEN(expected));
-  FOR i := 0 TO pos-1 DO ASSERT(output[i] = expected[i]) END
+  FOR i := 0 TO pos-1 DO ASSERT(output[i] = expected[i]) END;
+  body.start := 0; body.count := LEN(path);
+  ASSERT(C.WriteAllRange(C.Stdout, path, body, n) = IO.Ok); ASSERT(n = LEN(path))
 RETURN 0 END main;
 END Main.
 ```
 
-Build with `oberon build . -O --heap none -o demo` and run `./demo`; success
-is silent with exit zero. The client feeds a request one byte at a time, copies
-its retained target after the source is reused, then drains a fixed response
-one byte at a time. Keep the lock; restore with `gritpack sync --frozen` and
-run `gritpack verify`.
+The display example uses `IO.Console` and runs with a heap-enabled profile. The same HTTP parsing and response assertions also run in a separate heap-free client.
 
-For a separately staged local hub, append `--hub "$hub" --ca "$ca"` to both
-`gritpack add` and `gritpack sync --frozen`. The hub must serve HTTP and its
-pinned stdlib. A local fixture does not establish public availability.
+`oberon run` prints:
+
+```text
+/health
+```
+
+## Caller-owned storage
+
+The example uses the primary caller-owned API. `Parser` and `Writer` retain coordinates and progress, never references to arrays. Allocate `head`, `fields` (an array of `Field`), `line` and response `backing` for as long as their state is in use. Calls must receive the same arrays and unchanged lengths until reset or completion; equal length alone cannot detect replacement or mutation. The parser head and line arrays, writer backing, source, scratch and destination arrays must be disjoint. The parser retains request metadata in `head` and `fields`; `Bytes.Range` values for retained metadata remain valid until reset, storage reuse, a terminal parse error or truncation. After an error or truncation, metadata lookup and copy calls fail; copy anything needed before then. `Body` ranges refer to the input span only until the caller reuses it.
+
+`Reset(p, head, fields, line, maxLine, maxTrailerBytes, maxTrailerFields, maxBody)` binds capacities and explicit limits. `ResetUpgrade(p, head, fields, line, maxLine, maxTrailerBytes, maxTrailerFields)` selects the strict upgrade path. `Feed(p, head, fields, line, src, start, count, consumed, body)` consumes the given span. Different storage lengths produce `InvalidRange` with zero consumption; retry with the original arrays. `Finish`, `Complete` and `UpgradeReady` inspect state. `Method`, `Target`, `HeaderCount`, `HeaderAt`, `Header`, `Copy`, `ContentLength`, `Chunked` and `KeepAlive` retrieve retained information; calls taking `head` or `fields` require the original matching arrays.
+
+`StartFixed(w, backing, status, length, close)`, `StartChunked(w, backing, status, close)`, `StartEmpty(w, backing, status, close)`, `StartHead(w, backing, status, length, close)` and `StartSwitching(w, backing, accept)` preflight the complete mandatory response head. The same-sized backing array must be supplied throughout a response; a mismatch returns `InvalidRange` and does not advance the writer. `AddHeader(w, backing, name, nameCount, value, start, count)` appends an explicit field; `EndHeaders(w, backing)` finishes the head. `Write(w, backing, src, start, count, n)` may accept a prefix: advance by `n` and retry after output is drained. `Pending(w)` and `Sent(w)` inspect state. `Pull(w, backing, dst, start, count, n)`, `Drain(w, backing, output, storage, n)` and `EndResponse(w, backing)` transfer and finish the response. Small backing arrays are rejected when mandatory framing cannot fit.
+
+For byte lookups, use `HeaderAt(p, fields, index, name, value)`, `Header(p, head, fields, name, count, occurrence, value)` and `Copy(p, head, part, dst, start)`. `Method(p, part)` and `Target(p, part)` return ranges. `HeaderCount(p)`, `ContentLength(p)`, `Chunked(p)` and `KeepAlive(p)` inspect state without touching arrays. `Finish(p)`, `Complete(p)` and `UpgradeReady(p)` likewise need only state.
+
+`HTTP.Text.Header(p, head, fields, name, occurrence, scratch, value)` converts a managed text name into caller scratch for lookup. `HTTP.Text.AddHeader(w, backing, name, value, scratch)` converts ASCII text in disjoint caller scratch before appending. These managed text helpers require a heap-enabled client; byte APIs remain heap-free.
+
+The library does not read sockets or own transport. `HTTP.Text` provides optional text header helpers.
 
 ## Reading one request
 
-Keep one HTTP.Parser per active connection. Call HTTP.Reset(p, maxBody)
+Keep one HTTP.Parser per active connection. Call HTTP.Reset(p, head, fields, line, maxLine, maxTrailerBytes, maxTrailerFields, maxBody)
 before the first request. The limit is a nonnegative count of decoded
 body bytes. A negative limit returns FALSE and leaves the parser untouched.
 The caller owns the input array, message dispatch and read deadlines.
 
-A single step with IO.Buffered looks like this. Process a body span before
+A single step with IO.Buffered looks like this. `stop` is a caller-owned BOOLEAN initially FALSE; `maxBody` is the nonnegative limit selected for each request. Process a body span before
 advancing the input ring. Arrange for downstream capacity before calling
 Feed because the parser advances when it returns a span.
 
 ```oberon
-IF B.Readable(input, window) = IO.Ok THEN
-  event := HTTP.Feed(p, storage, window.start, window.count, used, body);
+IF ~stop & (B.Readable(input, window) = IO.Ok) THEN
+  event := HTTP.Feed(p, head, fields, line, storage, window.start, window.count, used, body);
   IF event = HTTP.Headers THEN
     CheckRequest(p)
   ELSIF event = HTTP.Body THEN
     AcceptBytes(storage, body.start, body.count)
   END;
   ASSERT(B.Consume(input, used));
-  IF HTTP.Complete(p) THEN Dispatch(p) END
+  IF HTTP.Complete(p) THEN
+    Dispatch(p); (* Copy anything needed before resetting. *)
+    IF HTTP.KeepAlive(p) THEN
+      ASSERT(HTTP.Reset(p, head, fields, line, maxLine, maxTrailerBytes, maxTrailerFields, maxBody))
+    ELSE
+      CloseConnection; stop := TRUE
+    END
+  END
 END
 ```
 
 Here B aliases IO.Buffered, and window and body are Bytes.Range values.
-CheckRequest, AcceptBytes and Dispatch stand for caller code. The example
+CheckRequest, AcceptBytes, Dispatch and CloseConnection stand for caller code. Once stop is true, do not call this step again. Reset happens once after dispatch; bytes remaining in the input ring belong to the next request and are fed to the reset parser before waiting for more input. The example
 shows successful progress. Handle errors as described below. The complete
 loopback client in the source checkout includes socket readiness.
 
@@ -199,40 +151,50 @@ Method and Target write ranges into the retained head. HeaderCount and
 HeaderAt enumerate fields in wire order with zero-based indexes. Header
 accepts a byte array, its live length, a zero-based occurrence and a VAR
 value range. Header names compare case-insensitively. Values omit surrounding
-space and tab. HTTP.Text.Header(p, "x-tag", 1, part) looks up the second
-occurrence using a managed name and a bounded temporary byte array.
+space and tab. HTTP.Text.Header(p, head, fields, "x-tag", 1, scratch, part) looks up the second
+occurrence using a managed name and caller-provided scratch.
 
-HTTP.Copy(p, part, dst, start) copies a retained range into caller storage.
+HTTP.Copy(p, head, part, dst, start) copies a retained range into caller storage.
 A failed lookup or copy leaves outputs unchanged. Ranges survive reuse of
 the network buffer. They are offsets, not lifetime-checked references.
-Discard them at reset or parse failure. Copy what must outlive the request
+Discard them at reset, storage reuse, terminal parse error or truncation. Copy what must outlive the request
 into caller storage or an arena before reset. Body bytes are never retained.
 ContentLength returns −1 when absent. Chunked identifies chunk framing.
 KeepAlive reports the HTTP/1.1 default unless Connection includes close.
-Metadata is available after Headers and remains available through Done.
+Metadata is available after Headers and remains available through Done if parsing completes without a terminal error or truncation.
+
+## WebSocket upgrade
+
+`ResetUpgrade(parser, head, fields, line, maxLine, maxTrailerBytes, maxTrailerFields)` opts into parsing a single body-free WebSocket upgrade request. It requires exactly GET and HTTP/1.1, a valid Host, one `Upgrade: websocket` value and a `Connection` token naming Upgrade; close, content length, transfer encoding, Expect and Trailer are refused. The ordinary `Reset` continues to reject Upgrade. `UpgradeReady(parser)` becomes true only after validating this HTTP request shape; `Feed` stops at the end of the HTTP header and leaves any subsequent frame bytes unconsumed. The caller must separately validate WebSocket-specific version, key, origin and policy.
+
+`StartSwitching(writer, backing, accept)` takes exactly 28 bytes of canonical Base64 accept value and immediately exposes a complete 101 response to `Pull` or `Drain`; invalid values and busy writers leave the writer unchanged. It checks the encoded value's shape, not its derivation. The caller must obtain the accept value through a suitable handshake provider. General response starters continue to reject status 101.
 
 ## Limits and grammar
 
-| Resource | Bound |
+| Resource | Caller-selected bound |
 | --- | --- |
-| Head including request line and all CRLFs | 8,192 bytes |
-| Request line or individual field excluding CRLF | 4,096 bytes |
-| Head fields | 64 |
-| Decoded body | Caller-supplied at reset |
-| Chunk size line with extensions or individual trailer line excluding CRLF | 1,024 bytes |
-| Trailer section including its terminating CRLF | 8,192 bytes and 64 fields |
+| Head including request line and all CRLFs | `LEN(head)` |
+| Request line or individual header field, excluding CRLF | `maxLine`, also bounded by `LEN(head)` |
+| Request header fields | `LEN(fields)` |
+| Decoded body | `maxBody` supplied at reset |
+| Chunk-size or individual trailer line, excluding CRLF | `LEN(line)` |
+| Trailer section including its terminating CRLF | `maxTrailerBytes` bytes and `maxTrailerFields` fields |
 
-The parser owns fixed storage for the head, field ranges, one chunk line
-and scalar state. Reset rewinds cursors. It does not erase old memory.
-The parser retains no caller buffer or body and creates no per-request
-queue. Use the heap-disabled client in the source checkout for a minimal
-dependency profile.
+Parser state stores coordinates and capacities; the caller retains the arrays. Reset rewinds cursors without erasing old bytes. The parser neither retains a body buffer nor creates a per-request queue.
+
+An actual parser storage or configured limit exhaustion returns `TooLarge` and is terminal until reset. A mismatch in the lengths of the caller-owned arrays returns `InvalidRange` with no consumption or parser change: retry with the original arrays. A writer's insufficient head or field capacity returns `TooLarge` without committing that operation; caller-owned storage-length mismatch likewise returns `InvalidRange` without advancing it.
 
 This is a strict subset of [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112.html)
 for an origin server. Only origin-form targets and OPTIONS * are accepted.
-A single Host is required. Authorities accept DNS labels, dotted IPv4 or
-bracketed IPv6 with an optional decimal port. Request targets retain escapes.
-The server must still authorize the host and route. CONNECT and Upgrade
+A single Host is required. Authorities accept ASCII DNS-style labels, dotted
+IPv4 or bracketed IPv6, with an optional decimal port. After removing an
+optional final dot, a host containing dots and only digits is reserved for
+IPv4: it must contain exactly four decimal octets, each from 0 to 255, with
+no leading zero on a multi-digit octet. Thus `123.456` is refused, while
+`123.456.example` and `192.0.2.1` are accepted. This narrow server grammar
+avoids ambiguity around abbreviated numeric addresses; it is not a complete
+DNS validator. Request targets retain escapes.
+The server must still authorize the host and route. CONNECT and ordinary-mode Upgrade
 are unsupported. No automatic 100 Continue response is sent.
 
 Field folding, whitespace before a colon, bare LF, duplicate Content-Length
@@ -246,16 +208,16 @@ agreement with arbitrary upstream proxies.
 
 ## Writing one final response
 
-Keep an HTTP.Writer per active response. It owns an 8,192-byte staging
-array, reused for the head and each body fragment. No input reference
+Keep an HTTP.Writer and a caller-owned backing array per active response.
+The array is reused for the head and each body fragment. No input reference
 escapes. A fresh writer is idle. Start again only after Sent is true.
 
 | Call | Wire behavior |
 | --- | --- |
-| StartFixed(w, status, length, close) | Generate Content-Length. Require exactly length accepted payload bytes. |
-| StartChunked(w, status, close) | Generate Transfer-Encoding: chunked. EndResponse queues a single terminal chunk. |
-| StartHead(w, status, length, close) | Report the corresponding GET length and reject payload bytes. |
-| StartEmpty(w, status, close) | Emit 204 or 304 without a length, transfer coding or payload. |
+| StartFixed(w, backing, status, length, close) | Generate Content-Length. Require exactly length accepted payload bytes. |
+| StartChunked(w, backing, status, close) | Generate Transfer-Encoding: chunked. EndResponse queues a single terminal chunk. |
+| StartHead(w, backing, status, length, close) | Report the corresponding GET length and reject payload bytes. |
+| StartEmpty(w, backing, status, close) | Emit 204 or 304 without a length, transfer coding or payload. |
 
 Use final status codes 200–599, excluding 205. For 204 and 304 only
 StartEmpty is supported. Unlisted codes have an empty reason phrase.
@@ -264,22 +226,21 @@ reuse must be answered with close set. The caller must actually close
 after the last queued byte. Supply Date when required by server policy
 and HTTP semantics. The writer has no clock or representation metadata.
 
-1. Check the start result. AddHeader(w, name, nameCount, value, start,
-   count) takes byte arrays. HTTP.Text.AddHeader(w, name, value) accepts
+1. Check the start result. AddHeader(w, backing, name, nameCount, value, start,
+   count) takes byte arrays. HTTP.Text.AddHeader(w, backing, name, value, scratch) accepts
    ASCII STRINGs. Both preserve order and repeated fields. Invalid names,
    CR/LF injection and caller-controlled framing or connection fields
    fail before mutation. The head limit includes automatic fields and
-   the final CRLF. No output is visible until EndHeaders(w) succeeds.
-2. While Pending(w) is positive, call Pull(w, dst, start, count, n)
-   to transfer a prefix, or Drain(w, ring, storage, n) for one writable
+   the final CRLF. No output is visible until EndHeaders(w, backing) succeeds.
+2. While Pending(w) is positive, call Pull(w, backing, dst, start, count, n)
+   to transfer a prefix, or Drain(w, backing, ring, storage, n) for one writable
    IO.Buffered span. A full ring leaves the writer unchanged. A partial
    socket write consumes only its accepted count from the ring. Retain
    the rest across would-block and resume after readiness.
-3. Write(w, src, start, count, n) accepts up to 8,192 bytes in fixed mode
-   or 8,184 bytes in chunked mode per call. Advance the source by n and
+3. Write(w, backing, src, start, count, n) accepts a prefix that fits in the caller-owned backing array, including any chunk framing. Advance the source by n and
    drain the staged bytes. A zero-length write never terminates a body.
    Fixed mode rejects an offer larger than the outstanding length in full.
-4. Call EndResponse(w) after draining. A short fixed body can be completed
+4. Call EndResponse(w, backing) after draining. A short fixed body can be completed
    by writing the missing bytes. Drain the final chunk if present.
    Sent(w) means all bytes left the writer. Check the ring separately
    before closing or handing the connection back.
@@ -290,56 +251,33 @@ for producer input, and IO.End after completion. HTTP.BadState rejects
 out-of-order calls, HTTP.LengthMismatch rejects incompatible body lengths,
 and HTTP.InvalidRange, Malformed, TooLarge and Unsupported describe invalid
 arguments or unsupported wire policy. Use named results. Request events and HTTP
-refusals are distinct from IO results. Their numeric values changed in
-the network status migration.
-Rebuild clients and replace raw numeric tests.
+refusals are distinct from IO results.
 
 The TCP example in the source checkout sends both response modes on
 one connection using a five-byte ring and two-byte transport offers.
 Its loops are for a bounded test. An event-driven server should limit work
 per turn and resume the same cursors after readiness.
 
-## Checking a source checkout
 
-Use Bosun and Captain 1.0.1+build-1029, Gritpack 1.2.91+build-1356,
-Oberon 1.0.0+build-371, verified published stdlib 1.0.0, `jq` and standard
-shell tools on Linux x86-64. The compiler SHA-256 is
-`1ad0fb64d32d69ad56d1055f87935aae6462aa99c4d7b04912b751e0f1f65c1f`.
-Set `compiler` and `stdlib` to absolute paths and use a fresh absolute scratch
-and one Victus gate unit per invocation:
+## Limits
+
+The writer preflights mandatory framing; `TooLarge` means the requested head or field cannot fit. The benchmark parses a 33-byte request in units of 1,000 requests; its throughput target is provisional and unmeasured.
+
+## Running the tests
 
 ```sh
-bosun list --json
-bosun check
-bosun test compiler="$compiler" stdlib="$stdlib" scratch="$(mktemp -d)" mode=normal profile=request-debug
-bosun test compiler="$compiler" stdlib="$stdlib" scratch="$(mktemp -d)" mode=normal profile=ring-heap-free
-bosun mutate compiler="$compiler" stdlib="$stdlib" scratch="$(mktemp -d)" mode=normal profile=request-debug fault=request-length
+git clone https://github.com/frogfishio/oberon-http
+cd oberon-http
+gritpack sync
+oberon run --member tests/http
 ```
 
-The individual profiles are `request-debug`, `request-optimized`,
-`responses-debug`, `responses-optimized`, `ring-heap-free`, `large-heap-free`
-and `loopback-debug`; the last requires a permitted local loopback socket.
-`wrong-debug` is a negative control. Use `request-length` with either request
-profile, `response-length` with either response profile and `backpressure`
-with `large-heap-free`; each mutation must reach the designated assertion
-between passing tests. A build error is not detection. The shared native caller also
-checks network status compatibility with `--check-network-statuses`; remapped
-mode verifies the exact remapped stdlib identity and is not a general override.
-The source checkout retains the original runner as historical evidence.
+The request client exits with status 0 on success. The caller-owned parser, writer and managed text clients are `tests/http/StorageParser.ob`, `StorageWriter.ob` and `StorageText.ob`; the source checkout also contains response, ring, upgrade and loopback clients.
 
-### Staged installation check
+## Learn more
 
-Run `bosun check` to produce `.bosun/http.capsule`. With a read-only loopback
-hub serving HTTP and pinned stdlib, absolute compiler and CA paths, and an
-existing fresh absolute scratch directory, run each as a separate Victus gate
-unit with the same arguments:
+See [oberonlang.org](https://oberonlang.org) and [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112).
 
-```sh
-bosun install compiler="$compiler" scratch="$scratch" hub="$hub" ca="$ca" path="$PATH"
-bosun restore compiler="$compiler" scratch="$scratch" hub="$hub" ca="$ca" path="$PATH"
-```
+## Licence
 
-Install creates a consumer; restore copies its lock into a separate fresh
-consumer with empty caches. Both compare the capsule with the lock and
-installed files, then run the README example under `--heap none`. The local hub
-is prepared separately; neither task publishes.
+[MIT](LICENSE). Copyright (c) 2026 Alexander R. Croft. Published by Frogfish LLC.

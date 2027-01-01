@@ -1,36 +1,45 @@
+(* SPDX-FileCopyrightText: Copyright (C) Alexander R. Croft *)
+(* SPDX-License-Identifier: MIT *)
 MODULE HTTP.Text;
 IMPORT HTTP, Bytes, IO;
 
-(* Optional convenience for managed callers. The parser itself accepts
-   byte names and remains available with the heap disabled. *)
-PROCEDURE Header*(p: HTTP.Parser; name: STRING; occurrence: INTEGER; VAR value: Bytes.Range): BOOLEAN;
-VAR bytes: ARRAY HTTP.MaxLine OF BYTE; i: INTEGER; ok: BOOLEAN;
+(** Find a caller-storage parser header using text and caller scratch. The
+    ASCII name must fit scratch. Failure leaves the output range unchanged. *)
+PROCEDURE Header*(p: HTTP.Parser; head: ARRAY OF BYTE; fields: ARRAY OF HTTP.Field;
+                      name: STRING; occurrence: INTEGER; VAR scratch: ARRAY OF BYTE;
+                      VAR value: Bytes.Range): BOOLEAN;
+VAR i: INTEGER; ok: BOOLEAN;
 BEGIN
-  ok := (LEN(name) > 0) & (LEN(name) < HTTP.MaxLine);
-  i := 0;
-  WHILE ok & (i < LEN(name)) DO
-    ok := ORD(name[i]) < 128;
-    IF ok THEN bytes[i] := ORD(name[i]) END;
-    INC(i)
-  END;
-  RETURN ok & HTTP.Header(p, bytes, i, occurrence, value)
-END Header;
+  ok := (LEN(name) > 0) & (LEN(name) <= LEN(scratch)); i := 0;
+  WHILE ok & (i < LEN(name)) DO ok := ORD(name[i]) < 128; INC(i) END;
+  IF ok THEN
+    FOR i := 0 TO LEN(name) - 1 DO scratch[i] := ORD(name[i]) END;
+    ok := HTTP.Header(p, head, fields, scratch, LEN(name), occurrence, value)
+  END
+RETURN ok END Header;
 
-(* Accept ASCII text. Use HTTP.AddHeader for already encoded bytes. *)
-PROCEDURE AddHeader*(VAR w: HTTP.Writer; name, value: STRING): INTEGER;
-VAR line: ARRAY HTTP.MaxLine OF BYTE; i, ch, code: INTEGER;
+(** Append ASCII text using caller-owned writer storage and conversion scratch.
+    Scratch and backing must be disjoint. TooLarge reports insufficient scratch;
+    invalid text is Malformed and the writer is unchanged. *)
+PROCEDURE AddHeader*(VAR w: HTTP.Writer; VAR backing: ARRAY OF BYTE;
+                         name, value: STRING; VAR scratch: ARRAY OF BYTE): INTEGER;
+VAR i, ch, code: INTEGER;
 BEGIN
-  IF (LEN(name) > HTTP.MaxLine - 2) OR (LEN(value) > HTTP.MaxLine - 2 - LEN(name)) THEN
-    code := HTTP.TooLarge
+  code := IO.Ok;
+  IF (LEN(name) > LEN(scratch)) OR (LEN(value) > LEN(scratch) - LEN(name)) THEN code := HTTP.TooLarge
   ELSE
-    i := 0; code := IO.Ok;
+    i := 0;
     WHILE (i < LEN(name) + LEN(value)) & (code = IO.Ok) DO
       IF i < LEN(name) THEN ch := ORD(name[i]) ELSE ch := ORD(value[i - LEN(name)]) END;
-      IF ch > 127 THEN code := HTTP.Malformed ELSE line[i] := ch END;
+      IF ch > 127 THEN code := HTTP.Malformed END;
       INC(i)
     END;
-    IF code = IO.Ok THEN code := HTTP.AddHeader(w, line, LEN(name), line, LEN(name), LEN(value)) END
-  END;
-  RETURN code
-END AddHeader;
+    IF code = IO.Ok THEN
+      FOR i := 0 TO LEN(name) - 1 DO scratch[i] := ORD(name[i]) END;
+      FOR i := 0 TO LEN(value) - 1 DO scratch[LEN(name) + i] := ORD(value[i]) END;
+      code := HTTP.AddHeader(w, backing, scratch, LEN(name), scratch, LEN(name), LEN(value))
+    END
+  END
+RETURN code END AddHeader;
+
 END HTTP.Text.
